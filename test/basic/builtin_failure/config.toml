@@ -1,0 +1,57 @@
+test = "compute"
+expect = "failure"
+
+[compilers_flags]
+gcc = [
+    "-std=c23",
+    "-include", "assert.h",
+    "-include", "stddef.h",
+    "-pedantic-errors",
+    "-Wformat=2",
+    "-Wformat-overflow=2",
+    "-Wformat-truncation=2",
+    "-Wformat-signedness",
+    "-Wstrict-aliasing=3",
+    "-Wno-stringop-overflow",
+    "-fanalyzer",
+    """-fsanitize=\
+        address,\
+        undefined,\
+        leak,\
+        pointer-compare,\
+        pointer-subtract,\
+        bounds-strict""",
+    "-fstack-protector-strong",
+    "-fstack-clash-protection",
+    "-fno-omit-frame-pointer",
+    "-fno-sanitize-recover=all",
+]
+
+clang = [
+    "-std=c23",
+    "-include", "assert.h",
+    "-include", "stddef.h",
+    "-pedantic-errors",
+    "-Wformat=2",
+    "-Wformat-overflow",
+    "-Wformat-truncation",
+    "-Wformat-signedness",
+    """-fsanitize=\
+        address,\
+        undefined,\
+        leak,\
+        pointer-compare,\
+        pointer-subtract,\
+        local-bounds""",
+    "-fstack-protector-strong",
+    "-fstack-clash-protection",
+    "-fno-omit-frame-pointer",
+    "-fno-sanitize-recover=all",
+]
+
+[exceptions]
+gcc = [
+]
+
+clang = [
+]

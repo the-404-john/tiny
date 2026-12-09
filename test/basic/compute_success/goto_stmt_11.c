@@ -1,0 +1,10 @@
+int main() {
+    goto out;
+
+    return 1;
+
+    {
+out:
+        return 0;
+    }
+}

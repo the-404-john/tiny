@@ -1,0 +1,25 @@
+[compilers_flags]
+gcc = [
+    "-std=c23",
+    "-include", "assert.h",
+    "-include", "stddef.h",
+    "-pedantic-errors",
+    "-Wno-builtin-declaration-mismatch",
+    "-fsyntax-only",
+]
+
+clang = [
+    "-std=c23",
+    "-include", "assert.h",
+    "-include", "stddef.h",
+    "-pedantic-errors",
+    "-Wno-incompatible-library-redeclaration",
+    "-fsyntax-only",
+]
+
+[exceptions]
+gcc = [
+]
+
+clang = [
+]

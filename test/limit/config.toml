@@ -1,0 +1,34 @@
+test = "compile"
+expect = "success"
+
+[compilers_flags]
+gcc = [
+    "-std=c23",
+    "-include", "assert.h",
+    "-include", "stddef.h",
+    "-pedantic-errors",
+    "-w",
+    "-fsyntax-only"
+]
+
+clang = [
+    "-std=c23",
+    "-include", "assert.h",
+    "-include", "stddef.h",
+    "-pedantic-errors",
+    "-Wno-everything",
+    "-fsyntax-only"
+]
+
+[exceptions]
+gcc = [
+]
+
+clang = [
+    "limit/dec_expr_01.c", # Optional support (_Decimal*)
+    "limit/dec_expr_02.c",
+    "limit/dec_expr_03.c",
+    "limit/var_decl_17.c",
+    "limit/var_decl_18.c",
+    "limit/var_decl_19.c"
+]

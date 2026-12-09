@@ -1,0 +1,8 @@
+int main() {
+    int x = 0;
+
+    if ( true )
+        x += 1;
+
+    return 0;
+}

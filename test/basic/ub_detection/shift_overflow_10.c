@@ -1,0 +1,5 @@
+int main() {
+    signed long long int x = 1 << 63;
+
+    return 0;
+}

@@ -1,4 +1,6 @@
-from nodes      import Int
+from __future__ import annotations
+
+from nodes      import Int, Sign
 from limits     import *
 
 
@@ -6,7 +8,8 @@ Offset = int
 
 
 class ValType:
-    pass
+    size: int
+    align: int
 
 
 class VoidValType(ValType):
@@ -41,6 +44,8 @@ class PtrValType(ValType):
 
 class ArrValType(ValType):
     def __init__(self, length: int, base_type: ValType) -> None:
+        assert not isinstance(base_type, VoidValType)
+
         self.size = base_type.size * length
         self.align = base_type.align
 
@@ -48,22 +53,13 @@ class ArrValType(ValType):
         self.base_type = base_type
 
 
-class EnumValType(ValType):
-    def __init__(self,
-                 iden: str | None,
-                 members: dict[str, IntVal]) -> None:
-        self.size = DEFAULT_INT_SIZE[Int.int]
-        self.align = DEFAULT_INT_SIZE[Int.int]
-
-        self.iden = iden
-        self.members = members
-
-
-Field = tuple[str | None, ValType]
+Field = tuple[str, ValType]
 
 
 class Member:
     def __init__(self, val_type: ValType, byte_idx: int) -> None:
+        assert not isinstance(val_type, VoidValType)
+
         self.val_type = val_type
         self.byte_idx = byte_idx
 
@@ -82,8 +78,6 @@ class StructValType(ValType):
             self.complete(members)
 
     def complete(self, members: list[Field]) -> None:
-        self.members = dict()
-
         for (member_iden, member_type) in members:
             self.add_member(member_iden, member_type)
             self.align = max(self.align, member_type.align)
@@ -93,6 +87,9 @@ class StructValType(ValType):
     def add_member(self,
                    member_iden: str,
                    member_type: ValType) -> None:
+        if self.members is None:
+            self.members = dict()
+
         padding = -self.size % member_type.align
         byte_idx = self.size + padding
 
@@ -104,8 +101,7 @@ SCALAR_VAL_TYPES = (
     BoolValType,
     IntValType,
     PtrValType,
-    NullValType,
-    EnumValType
+    NullValType
 )
 
 
@@ -117,25 +113,28 @@ def val_type_eq(fst: ValType, snd: ValType) -> bool:
         return True
 
     if isinstance(fst, IntValType):
+        assert isinstance(snd, IntValType)
         return fst.size == snd.size and fst.signed == snd.signed
 
     if isinstance(fst, PtrValType):
+        assert isinstance(snd, PtrValType)
         return val_type_eq(fst.base_type, snd.base_type)
 
     if isinstance(fst, ArrValType):
+        assert isinstance(snd, ArrValType)
         return fst.length == snd.length and \
                val_type_eq(fst.base_type, snd.base_type)
 
-    if isinstance(fst, (EnumValType, StructValType)):
+    if isinstance(fst, StructValType):
         return fst is snd
 
-    assert False
+    raise AssertionError()
 
 
 def val_type_contains(val_type: ValType,
                       byte_idx: int,
                       sub_val_type: ValType) -> bool:
-    if byte_idx == 0 and eq_val_type(val_type, sub_val_type):
+    if byte_idx == 0 and val_type_eq(val_type, sub_val_type):
         return True
 
     if isinstance(val_type, ArrValType):
@@ -148,6 +147,9 @@ def val_type_contains(val_type: ValType,
         return val_type_contains(base_type, rest, sub_val_type)
 
     if isinstance(val_type, StructValType):
+        if val_type.members is None:
+            return False
+
         for member in val_type.members.values():
             start = member.byte_idx
             end   = member.byte_idx + member.val_type.size
@@ -162,10 +164,6 @@ def val_type_contains(val_type: ValType,
     return False
 
 
-def val_type_comparible(fst: ValType, snd: ValType) -> bool:
-    pass
-
-
 def default_int_type() -> IntValType:
     return IntValType(
         DEFAULT_INT_SIZE[Int.int],
@@ -173,7 +171,14 @@ def default_int_type() -> IntValType:
     )
 
 
-def max_int_type() -> IntValType:
+def max_signed_type() -> IntValType:
+    return IntValType(
+        DEFAULT_INT_SIZE[Int.long_long],
+        True
+    )
+
+
+def max_unsigned_type() -> IntValType:
     return IntValType(
         DEFAULT_INT_SIZE[Int.long_long],
         False

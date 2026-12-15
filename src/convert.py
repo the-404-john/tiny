@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from value  import *
 from memory import *
 from limits import *
@@ -39,6 +41,8 @@ class Convert:
         block = MemBlock(val.val_type)
 
         for byte_idx in range(val.val_type.size):
+            byte: Byte
+
             if val.val is None:
                 byte = 0
             else:
@@ -62,12 +66,6 @@ class Convert:
 
         return block
 
-    def to_mem_enum(self, val: EnumVal) -> MemBlock:
-        size = val.val_type.size
-        raw = val.val % (1 << (size * CHAR_BIT_SIZE))
-
-        return self.mem_create(raw, val.val_type)
-
     def to_mem_struct(self, val: StructVal) -> MemBlock:
         block = MemBlock(val.val_type)
 
@@ -75,6 +73,7 @@ class Convert:
             block.poison(byte_idx)
 
         members = val.val_type.members
+        assert members is not None
 
         for (iden, sub_val) in val.val.items():
             if sub_val is None:
@@ -101,7 +100,7 @@ class Convert:
         if isinstance(val, StructVal):
             return self.to_mem_struct(val)
 
-        assert False
+        raise AssertionError()
 
     def raw_create(self, block: MemBlock) -> Error | int:
         raw = 0
@@ -113,6 +112,7 @@ class Convert:
             if isinstance(byte, Error):
                 return byte
 
+            assert not isinstance(byte, PtrByte)
             raw = raw * CHAR_MAX_PLUS_ONE + byte
 
         return raw
@@ -126,6 +126,8 @@ class Convert:
         return raw
 
     def to_val_bool(self, block: MemBlock) -> Error | Val:
+        assert isinstance(block.val_type, BoolValType)
+
         raw = self.raw_create(block)
 
         if isinstance(raw, Error):
@@ -134,6 +136,8 @@ class Convert:
         return BoolVal(raw == 1)
 
     def to_val_int(self, block: MemBlock) -> Error | Val:
+        assert isinstance(block.val_type, IntValType)
+
         raw = self.raw_create(block)
 
         if isinstance(raw, Error):
@@ -147,6 +151,8 @@ class Convert:
         return IntVal(raw, val_type)
 
     def to_val_ptr(self, block: MemBlock) -> Error | Val:
+        assert isinstance(block.val_type, PtrValType)
+
         fst_byte = block.get(0)
 
         if isinstance(fst_byte, Error):
@@ -175,6 +181,8 @@ class Convert:
         return self.to_val(sub_block)
 
     def to_val_arr(self, block: MemBlock) -> Error | Val:
+        assert isinstance(block.val_type, ArrValType)
+
         val_type = block.val_type
         base_type = val_type.base_type
 
@@ -191,20 +199,13 @@ class Convert:
 
         return ArrVal(val, val_type)
 
-    def to_val_enum(self, block: MemBlock) -> Error | Val:
-        raw = self.raw_create(block)
-
-        if isinstance(raw, Error):
-            return raw
-
-        if DEFAULT_INT_SIGNEDNESS == Sign.signed:
-            raw = self.raw_signed(raw, DEFAULT_INT_SIZE[Int.int])
-
-        return IntVal(raw, default_int_type())
-
     def to_val_struct(self, block: MemBlock) -> Error | Val:
+        assert isinstance(block.val_type, StructValType)
+
         val = dict()
         val_type = block.val_type
+
+        assert val_type.members is not None
 
         for (iden, member) in val_type.members.items():
             byte_idx, base_type = member.byte_idx, member.val_type
@@ -232,10 +233,7 @@ class Convert:
         if isinstance(val_type, ArrValType):
             return self.to_val_arr(block)
 
-        if isinstance(val_type, EnumValType):
-            return self.to_val_enum(block)
-
         if isinstance(val_type, StructValType):
             return self.to_val_struct(block)
 
-        assert False
+        raise AssertionError()

@@ -1,0 +1,39 @@
+[project]
+name = "tiny"
+version = "0.1.0"
+requires-python = ">=3.11"
+
+[dependency-groups]
+dev = [
+    "ruff",               # Checks syntax
+    "mypy",               # Checks type errors
+    "codespell",          # Checks typos
+]
+
+[tool.ruff]
+target-version = "py311"
+extend-exclude = ["build", "dist", "test/test.py"]
+
+[tool.ruff.lint]
+select = [
+    "F",                  # Checks undefined names, unused imports...
+    "B",                  # Checks possible bugs
+    "UP",                 # Checks outdated syntax
+    "PLE",                # Checks erroneous code
+    "PLW",                # Checks buggy code
+]
+ignore = [
+    "F403",               # Allows star imports, mypy checks the names
+    "F405",
+]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unreachable = true
+pretty = true
+exclude = ["build/", "dist/"]
+
+[tool.codespell]
+skip = "*.c,*.toml,.git,.venv,build,dist,./test/hidden"
+ignore-words-list = "statics"

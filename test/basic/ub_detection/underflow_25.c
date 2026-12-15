@@ -1,5 +1,5 @@
 int main() {
-    signed int x = -1'073'741'825;
+    signed int x = -1073741825;
 
     x += x;
 

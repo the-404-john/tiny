@@ -1,0 +1,114 @@
+test = "compute"
+expect = "failure"
+
+compilers = ["gcc", "clang", "tinycc", "tiny"]
+
+[compilers_flags]
+gcc = [
+    "-std=c23",
+    "-include", "assert.h",
+    "-include", "stddef.h",
+    "-pedantic-errors",
+    "-Wformat=2",
+    "-Wformat-overflow=2",
+    "-Wformat-truncation=2",
+    "-Wformat-signedness",
+    "-Wstrict-aliasing=3",
+    "-Wno-stringop-overflow",
+    "-fanalyzer",
+    """-fsanitize=\
+        address,\
+        undefined,\
+        leak,\
+        pointer-compare,\
+        pointer-subtract,\
+        bounds-strict""",
+    "-fstack-protector-strong",
+    "-fstack-clash-protection",
+    "-fno-omit-frame-pointer",
+    "-fno-sanitize-recover=all",
+]
+
+clang = [
+    "-std=c23",
+    "-include", "assert.h",
+    "-include", "stddef.h",
+    "-pedantic-errors",
+    "-Wformat=2",
+    "-Wformat-overflow",
+    "-Wformat-truncation",
+    "-Wformat-signedness",
+    "-Wno-null-conversion",
+    "-Wno-unused-value",
+    """-fsanitize=\
+        address,\
+        undefined,\
+        leak,\
+        pointer-compare,\
+        pointer-subtract,\
+        local-bounds""",
+    "-fstack-protector-strong",
+    "-fstack-clash-protection",
+    "-fno-omit-frame-pointer",
+    "-fno-sanitize-recover=all",
+]
+
+tinycc = [
+    "--run",
+    "--no-trace-triggers"
+]
+
+tiny = [
+]
+
+[exceptions]
+gcc = [
+    # Expected default int legnth is 16 bits
+    "regres/faulty/ub-left-shift-underflow-bool-literal.c",
+    "regres/faulty/ub-left-shift-underflow-bool-tmp.c",
+    "regres/faulty/ub-left-shift-underflow-bool-var.c",
+    "regres/faulty/ub-overflow-mul.c",
+    "regres/faulty/ub-overflow-shl.c",
+    "regres/faulty/ub-overshift-compound-left.c",
+    "regres/faulty/ub-overshift-compound-right.c",
+    "regres/faulty/ub-overshift-left.c",
+    "regres/faulty/ub-overshift-right.c",
+
+    # Default stack size is set by enviroment
+    "regres/faulty/stack-overflow.c"
+]
+
+clang = [
+    # Expected default int legnth is 16 bits
+    "regres/faulty/ub-left-shift-underflow-bool-literal.c",
+    "regres/faulty/ub-left-shift-underflow-bool-tmp.c",
+    "regres/faulty/ub-left-shift-underflow-bool-var.c",
+    "regres/faulty/ub-overflow-mul.c",
+    "regres/faulty/ub-overflow-shl.c",
+    "regres/faulty/ub-overshift-compound-left.c",
+    "regres/faulty/ub-overshift-compound-right.c",
+    "regres/faulty/ub-overshift-left.c",
+    "regres/faulty/ub-overshift-right.c",
+
+    # Default stack size is set by enviroment
+    "regres/faulty/stack-overflow.c"
+]
+
+tinycc = [
+]
+
+tiny = [
+    # Expected default int size is 16
+    "regres/faulty/ub-left-shift-underflow-bool-literal.c",
+    "regres/faulty/ub-left-shift-underflow-bool-tmp.c",
+    "regres/faulty/ub-left-shift-underflow-bool-var.c",
+    "regres/faulty/ub-overflow-mul.c",
+    "regres/faulty/ub-overflow-shl.c",
+    "regres/faulty/ub-overshift-compound-left.c",
+    "regres/faulty/ub-overshift-compound-right.c",
+    "regres/faulty/ub-overshift-left.c",
+    "regres/faulty/ub-overshift-right.c",
+
+    # Stack size in bytes is not limited
+    "regres/faulty/stack-overflow.c"
+]

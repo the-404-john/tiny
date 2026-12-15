@@ -1,0 +1,143 @@
+test = "compute"
+expect = "success"
+
+compilers = ["gcc", "clang", "tinycc", "tiny"]
+
+[compilers_flags]
+gcc = [
+    "-std=c23",
+    "-include", "assert.h",
+    "-include", "stddef.h",
+    "-pedantic-errors",
+    "-Wformat=2",
+    "-Wformat-overflow=2",
+    "-Wformat-truncation=2",
+    "-Wformat-signedness",
+    "-Wstrict-aliasing=3",
+    "-Wno-stringop-overflow",
+    "-fanalyzer",
+    """-fsanitize=\
+        address,\
+        undefined,\
+        leak,\
+        pointer-compare,\
+        pointer-subtract,\
+        bounds-strict""",
+    "-fstack-protector-strong",
+    "-fstack-clash-protection",
+    "-fno-omit-frame-pointer",
+    "-fno-sanitize-recover=all",
+]
+
+clang = [
+    "-std=c23",
+    "-include", "assert.h",
+    "-include", "stddef.h",
+    "-pedantic-errors",
+    "-Wformat=2",
+    "-Wformat-overflow",
+    "-Wformat-truncation",
+    "-Wformat-signedness",
+    "-Wno-null-conversion",
+    "-Wno-unused-value",
+    "-Wno-initializer-overrides",
+    """-fsanitize=\
+        address,\
+        undefined,\
+        leak,\
+        pointer-compare,\
+        pointer-subtract,\
+        local-bounds""",
+    "-fstack-protector-strong",
+    "-fstack-clash-protection",
+    "-fno-omit-frame-pointer",
+    "-fno-sanitize-recover=all",
+]
+
+tinycc = [
+    "--run",
+    "--no-trace-triggers"
+]
+
+tiny = [
+]
+
+[exceptions]
+gcc = [
+]
+
+clang = [
+]
+
+tinycc = [
+    # Not supported: 16-bit int and memory size limits
+    "regres/ugly/array-huge-2.c",
+    "regres/ugly/array-huge-3.c",
+    "regres/ugly/array-huge-4.c",
+    "regres/ugly/array-huge.c",
+    "regres/ugly/literal-overflows-int.c",
+    "regres/ugly/literal-too-large.c",
+    "regres/ugly/ub-left-shift-overflow.c",
+    "regres/ugly/ub-left-shift-underflow-bool-literal-constant.c",
+    "regres/ugly/ub-left-shift-underflow.c",
+    "regres/ugly/ub-overflow-mul.c",
+    "regres/ugly/ub-overshift-compound-left-constant.c",
+    "regres/ugly/ub-overshift-compound-right-constant.c",
+    "regres/ugly/ub-overshift-left-constant.c",
+    "regres/ugly/ub-overshift-left-rhs-constant.c",
+    "regres/ugly/ub-overshift-right-constant.c",
+    "regres/ugly/ub-overshift-right-rhs-constant.c",
+    "regres/ugly/unsigned-literal-too-large.c",
+
+    # Not supported: preprocessor
+    "regres/ugly/include.c",
+    "regres/ugly/pragma-malformed.c",
+    "regres/ugly/pragma-week.c",
+
+    # Not supported: full C initializer lists and braced scalars
+    "regres/ugly/init-array-designated-duplicate.c",
+    "regres/ugly/init-array-designated-mixing-1.c",
+    "regres/ugly/init-array-designated-mixing-2.c",
+    "regres/ugly/init-array-designated-out-of-order.c",
+    "regres/ugly/init-scalar-braces.c",
+    "regres/ugly/init-struct-designated-duplicate.c",
+    "regres/ugly/init-struct-designated-mixing-1.c",
+    "regres/ugly/init-struct-designated-mixing-2.c",
+    "regres/ugly/init-struct-designated-out-of-order.c",
+    "regres/ugly/init-struct-flattened.c",
+    "regres/ugly/init-struct-nested-designator.c",
+
+    # Not supported: pointers to arrays, array parameters and flexible array members
+    "regres/ugly/array-addrof.c",
+    "regres/ugly/array-arg.c",
+    "regres/ugly/struct-flexible-array-member.c",
+
+    # Not supported: functions used as values, unnamed parameters and storage classes
+    "regres/ugly/fun-addrof.c",
+    "regres/ugly/fun-deref.c",
+    "regres/ugly/nameless-argument-header.c",
+    "regres/ugly/static-multiple.c"
+]
+
+tiny = [
+    # Not supported: functions used as values, not called by name
+    "regres/ugly/fun-addrof.c",
+    "regres/ugly/fun-deref.c",
+
+    # Not supported: preprocessor
+    "regres/ugly/include.c",
+    "regres/ugly/pragma-malformed.c",
+    "regres/ugly/pragma-week.c",
+
+    # Not supported: array designators ([ 0 ] = 1)
+    "regres/ugly/init-array-designated-duplicate.c",
+    "regres/ugly/init-array-designated-mixing-1.c",
+    "regres/ugly/init-array-designated-mixing-2.c",
+    "regres/ugly/init-array-designated-out-of-order.c",
+
+    # Not supported: unnamed parameters
+    "regres/ugly/nameless-argument-header.c",
+
+    # Not supported: flexible array members
+    "regres/ugly/struct-flexible-array-member.c"
+]

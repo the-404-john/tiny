@@ -28,3 +28,7 @@ dmypy.json
 cython_debug/
 
 test/hidden/
+
+# Build output
+/build/
+/dist/

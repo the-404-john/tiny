@@ -1,5 +1,3 @@
-#include <assert.h>
-
 struct Tmp {
     int x;
     int y;

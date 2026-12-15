@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from nodes import Int, Sign
 
 

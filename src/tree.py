@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from tokenizer import *
 from parser    import Parser
 from nodes     import *
@@ -11,6 +13,9 @@ class Ast:
     def __init__(self, buf: str) -> None:
         self.buf = buf
         self.root: TransUnitDecl | None = None
+
+        # NOTE: All defined structs, in the order of their definitions
+        self.structs: list[StructTag] = []
 
     def build(self) -> Error | None:
         tokens = []
@@ -33,7 +38,7 @@ class Ast:
         try:
             root = Parser(self.buf, tokens).parse()
         except RecursionError:
-            return Error()
+            return Error(ErrorCode.E004)
 
         if isinstance(root, Error):
             return root

@@ -1,6 +1,8 @@
 test = "compute"
 expect = "failure"
 
+compilers = ["gcc", "clang", "tinycc", "tiny"]
+
 [compilers_flags]
 gcc = [
     "-std=c23",
@@ -49,9 +51,25 @@ clang = [
     "-fno-sanitize-recover=all",
 ]
 
+tinycc = [
+    "--run",
+    "--no-trace-triggers"
+]
+
+tiny = [
+]
+
 [exceptions]
 gcc = [
 ]
 
 clang = [
+]
+
+tinycc = [
+    # Not checked: parenthesized assert identifier
+    "basic/builtin_failure/assert_stmt_34.c"
+]
+
+tiny = [
 ]

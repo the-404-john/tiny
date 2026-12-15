@@ -1,5 +1,5 @@
 int main() {
-    signed short x = 16'385;
+    signed short x = 16385;
 
     x *= -2;
 

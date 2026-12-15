@@ -1,3 +1,8 @@
+test = "compile"
+expect = "failure"
+
+compilers = ["gcc", "clang", "tinycc", "tiny"]
+
 [compilers_flags]
 gcc = [
     "-std=c23",
@@ -17,9 +22,38 @@ clang = [
     "-fsyntax-only",
 ]
 
+tinycc = [
+    "-o",
+    "/dev/null",
+    "--no-trace-triggers"
+]
+
+tiny = [
+    "check"
+]
+
 [exceptions]
 gcc = [
+    # Undefined Behavior
+    "basic/compile_failure/fun_decl_11.c",
+    "basic/compile_failure/call_expr_01.c"
 ]
 
 clang = [
+    # Undefined Behavior
+    "basic/compile_failure/call_expr_01.c",
+    # Against standard complience
+    "basic/compile_failure/auto_decl_25.c"
+]
+
+tinycc = [
+    # Not checked: comma operator in enum constant expression
+    "basic/compile_failure/enum_decl_14.c",
+    # Verifying the undefined behavior at run-time
+    "basic/compile_failure/fun_decl_11.c"
+]
+
+tiny = [
+    # Verifying the undefined behavior at run-time
+    "basic/compile_failure/fun_decl_11.c"
 ]

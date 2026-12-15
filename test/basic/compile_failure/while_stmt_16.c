@@ -1,5 +1,5 @@
 int main() {
-    while ( int x = 1 ) {
+    while ( int x = 1; ) { // Error
         break;
     }
 

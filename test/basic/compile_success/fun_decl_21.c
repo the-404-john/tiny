@@ -5,4 +5,3 @@ int foo( int ** const ptr ) {
 int main() {
     return 0;
 }
-

@@ -1,6 +1,8 @@
 test = "compute"
 expect = "success"
 
+compilers = ["gcc", "clang", "tinycc", "tiny"]
+
 [compilers_flags]
 gcc = [
     "-std=c23",
@@ -49,9 +51,55 @@ clang = [
     "-fno-sanitize-recover=all",
 ]
 
+tinycc = [
+    "--run",
+    "--no-trace-triggers"
+]
+
+tiny = [
+]
+
 [exceptions]
 gcc = [
 ]
 
 clang = [
+]
+
+tinycc = [
+    # Not supported: floating-point types and literals
+    "basic/builtin_success/assert_stmt_03.c",
+
+    # Not supported: character literals
+    "basic/builtin_success/assert_stmt_04.c",
+
+    # Not supported: nullptr
+    "basic/builtin_success/assert_stmt_16.c",
+    "basic/builtin_success/assert_stmt_17.c",
+    "basic/builtin_success/assert_stmt_18.c",
+
+    # Not supported: string literals
+    "basic/builtin_success/assert_stmt_05.c",
+    "basic/builtin_success/assert_stmt_19.c",
+    "basic/builtin_success/assert_stmt_20.c",
+    "basic/builtin_success/assert_stmt_21.c",
+    "basic/builtin_success/assert_stmt_22.c",
+    "basic/builtin_success/assert_stmt_23.c",
+    "basic/builtin_success/assert_stmt_24.c",
+    "basic/builtin_success/assert_stmt_25.c",
+    "basic/builtin_success/assert_stmt_26.c"
+]
+
+tiny = [
+    "basic/builtin_success/assert_stmt_03.c",
+    "basic/builtin_success/assert_stmt_04.c",
+    "basic/builtin_success/assert_stmt_05.c",
+    "basic/builtin_success/assert_stmt_19.c",
+    "basic/builtin_success/assert_stmt_20.c",
+    "basic/builtin_success/assert_stmt_21.c",
+    "basic/builtin_success/assert_stmt_22.c",
+    "basic/builtin_success/assert_stmt_23.c",
+    "basic/builtin_success/assert_stmt_24.c",
+    "basic/builtin_success/assert_stmt_25.c",
+    "basic/builtin_success/assert_stmt_26.c"
 ]

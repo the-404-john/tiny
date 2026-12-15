@@ -1,18 +1,21 @@
+from __future__ import annotations
+
 import sys
 
-from cli import CLI
+from cli   import CLI
+from error import Error, EXIT_CODES, use_color
 
 
-def main() -> None:
+def main() -> int:
     sys.setrecursionlimit(10_000)
 
-    err = CLI(sys.args)
+    result = CLI(sys.argv).exec()
+    if isinstance(result, Error):
+        print(result.render(use_color()), file=sys.stderr)
+        return EXIT_CODES[result.code]
 
-    if isinstance(err, Error):
-        pass
-
-    sys.exit()
+    return result
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

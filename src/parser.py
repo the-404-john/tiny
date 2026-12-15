@@ -1,4 +1,6 @@
-from typing    import Callable
+from __future__ import annotations
+
+from collections.abc import Callable
 
 from tokenizer import *
 from nodes     import *
@@ -56,6 +58,8 @@ TYPE_KEYWORDS = {
     "unsigned", "struct", "enum", "const", "static"
 }
 
+BASE_NAMES = {2: "binary", 8: "octal", 10: "decimal", 16: "hexadecimal"}
+
 
 class NumParser:
     def __init__(self, token: Token, token_str: str) -> None:
@@ -93,7 +97,10 @@ class NumParser:
                 if self.in_range(val, int_type, sign):
                     return int_type, sign
 
-        return Error()
+        largest = "unsigned long long" if Sign.unsigned in signs else \
+                  "long long"
+
+        return Error(ErrorCode.E009, f"does not fit `{largest}`", self.token)
 
     def pos(self) -> int:
         return self.idx
@@ -123,7 +130,7 @@ class NumParser:
                   in_base: Callable[[str], bool],
                   base: int) -> Error | int:
         if not in_base(self.peek()):
-            return Error()
+            return self.invalid_digit(base)
 
         val = 0
 
@@ -131,9 +138,29 @@ class NumParser:
             val *= base
             val += int(self.fetch(), base)
 
+        if is_dec_digit(self.peek()):
+            return self.invalid_digit(base)
+
         return val
 
+    def invalid_digit(self, base: int) -> Error:
+        char = self.peek()
+        name = BASE_NAMES[base]
+
+        if char == '\0':
+            label = f"expected {name} digits after `{self.buf}`"
+        else:
+            label = f"invalid {name} digit `{char}`"
+
+        return Error(ErrorCode.E008, label, self.token)
+
+    def invalid_suffix(self, start: int) -> Error:
+        label = f"invalid suffix `{self.buf[start:]}`"
+        return Error(ErrorCode.E008, label, self.token)
+
     def fetch_suffix(self) -> Error | tuple[Int, Sign]:
+        start = self.pos()
+
         sign = Sign.signed
         int_type = Int.int
 
@@ -148,12 +175,12 @@ class NumParser:
 
         if self.match("u", True):
             if sign == Sign.unsigned:
-                return Error()
+                return self.invalid_suffix(start)
 
             sign = Sign.unsigned
 
         if self.pos() != self.end():
-            return Error()
+            return self.invalid_suffix(start)
 
         return (int_type, sign)
 
@@ -165,9 +192,10 @@ class NumParser:
             char = self.buf[self.idx + offset]
 
             if anycase:
-                char, wanted_char = char.lower(), wanted_char.lower()
+                if char.lower() != wanted_char.lower():
+                    return False
 
-            if char != wanted_char:
+            elif char != wanted_char:
                 return False
 
         self.idx += len(string)
@@ -186,7 +214,7 @@ class NumParser:
         if self.match("0b", True):
             val = self.fetch_num(is_bin_digit, 2)
 
-        elif self.match("0o", True) or self.match_old_oct_pre():
+        elif self.match_old_oct_pre():
             val = self.fetch_num(is_oct_digit, 8)
 
         elif self.match("0x", True):
@@ -232,6 +260,17 @@ class Parser:
             return None
 
         return BP.get(self.token_str(token))
+
+    def unexpected(self, expected: str) -> Error:
+        token = self.peek()
+
+        if token.tag == Tag.eof:
+            found = "end of file"
+        else:
+            found = f"`{self.token_str(token)}`"
+
+        label = f"expected {expected}, found {found}"
+        return Error(ErrorCode.E010, label, token)
 
     def pos(self) -> int:
         return self.idx
@@ -309,17 +348,18 @@ class Parser:
         token = self.expect(Tag.keyword, "sizeof")
 
         if not self.match(Tag.punct, "("):
-            return Error()
+            return self.unexpected("`(`")
 
         type_name = self.type_name()
         if isinstance(type_name, Error):
             return type_name
 
         if isinstance(type_name, VoidType):
-            return Error()
+            label = "`void` has no size"
+            return Error(ErrorCode.E023, label, type_name.token)
 
         if not self.match(Tag.punct, ")"):
-            return Error()
+            return self.unexpected("`)`")
 
         return SizeofExpr(token, type_name)
 
@@ -327,12 +367,12 @@ class Parser:
         token = self.expect(Tag.punct, ".")
 
         if not self.check(Tag.iden, None):
-            return Error()
+            return self.unexpected("identifier")
 
         iden = self.token_str(self.fetch())
 
         rec_init = None
-        expr: Error | Expr | Init | None = None
+        expr: Error | Expr | InitList | None = None
 
         if self.check(Tag.punct, "."):
             rec_init = self.init_member()
@@ -342,7 +382,7 @@ class Parser:
 
         else:
             if not self.match(Tag.punct, "="):
-                return Error()
+                return self.unexpected("`=`")
 
             if self.check(Tag.punct, "{"):
                 expr = self.init_list()
@@ -381,33 +421,42 @@ class Parser:
 
             if not self.match(Tag.punct, ",") and \
                not self.check(Tag.punct, "}"):
-                return Error()
+                return self.unexpected("`,` or `}`")
 
         return InitList(token, elems)
 
     def cast_or_compound_expr(self) -> Error | Expr:
         token = self.expect(Tag.punct, "(")
 
+        static_token = self.peek()
+        is_static = self.match(Tag.keyword, "static")
+
         expr_type = self.type_name()
         if isinstance(expr_type, Error):
             return expr_type
 
         if not self.match(Tag.punct, ")"):
-            return Error()
+            return self.unexpected("`)`")
 
         if self.check(Tag.punct, "{"):
             if isinstance(expr_type, VoidType):
-                return Error()
+                label = "a compound literal cannot have type `void`"
+                return Error(ErrorCode.E023, label, expr_type.token)
 
             init_expr = self.init_list()
 
             if isinstance(init_expr, Error):
                 return init_expr
 
-            return CompoundExpr(token, expr_type, init_expr)
+            return CompoundExpr(token, is_static, expr_type, init_expr)
+
+        if is_static:
+            label = "`static` is only allowed in a compound literal"
+            return Error(ErrorCode.E011, label, static_token)
 
         if isinstance(expr_type, ArrType):
-            return Error()
+            label = "cannot cast to an array type"
+            return Error(ErrorCode.E019, label, expr_type.token)
 
         expr = self.expr(UNA_PRE_BP)
         if isinstance(expr, Error):
@@ -423,7 +472,7 @@ class Parser:
             return expr
 
         if not self.match(Tag.punct, ")"):
-            return Error()
+            return self.unexpected("`)`")
 
         return ParenExpr(token, expr)
 
@@ -439,7 +488,7 @@ class Parser:
 
                 return OpExpr(token, op, [op_expr])
 
-        return Error()
+        return self.unexpected("expression")
 
     def expr_nud(self) -> Error | Expr:
         if self.check(Tag.iden, None):
@@ -475,7 +524,7 @@ class Parser:
             return idx_expr
 
         if not self.match(Tag.punct, "]"):
-            return Error()
+            return self.unexpected("`]`")
 
         return ArrSubExpr(token, base_expr, idx_expr)
 
@@ -502,7 +551,7 @@ class Parser:
             arg_exprs.append(expr)
 
         if not self.match(Tag.punct, ")"):
-            return Error()
+            return self.unexpected("`,` or `)`")
 
         return CallExpr(token, callee_expr, arg_exprs)
 
@@ -511,7 +560,7 @@ class Parser:
         is_arrow = self.token_str(token) == "->"
 
         if not self.check(Tag.iden, None):
-            return Error()
+            return self.unexpected("member name")
 
         member_iden = self.token_str(self.expect(Tag.iden, None))
 
@@ -526,7 +575,7 @@ class Parser:
             return then_expr
 
         if not self.match(Tag.punct, ":"):
-            return Error()
+            return self.unexpected("`:`")
 
         else_expr = self.expr(min_bp)
 
@@ -559,7 +608,7 @@ class Parser:
 
             return OpExpr(token, op, [l_expr, r_expr])
 
-        return Error()
+        return self.unexpected("operator")
 
     def expr_led(self, l_expr: Expr, min_bp: int) -> Error | Expr:
         if self.check(Tag.punct, "["):
@@ -639,13 +688,13 @@ class Parser:
             self.match(Tag.keyword, "int")
 
         if self.pos() == start:
-            return Error()
+            return self.unexpected("type name")
 
         return IntType(token, is_const, int_type, sign)
 
     def enum_const(self) -> Error | Const:
         if not self.check(Tag.iden, None):
-            return Error()
+            return self.unexpected("identifier")
 
         token = self.expect(Tag.iden, None)
         iden = self.token_str(token)
@@ -661,10 +710,13 @@ class Parser:
         return Const(token, iden, expr)
 
     def enum_consts(self) -> Error | list[Const]:
-        self.expect(Tag.punct, "{")
+        brace = self.expect(Tag.punct, "{")
         consts = []
 
         while not self.match(Tag.punct, "}"):
+            if self.check(Tag.eof, None):
+                return self.unexpected("`}`")
+
             const = self.enum_const()
 
             if isinstance(const, Error):
@@ -674,10 +726,11 @@ class Parser:
 
             if not self.match(Tag.punct, ",") and \
                not self.check(Tag.punct, "}"):
-                return Error()
+                return self.unexpected("`,` or `}`")
 
         if len(consts) == 0:
-            return Error()
+            label = "an enum needs at least one constant"
+            return Error(ErrorCode.E011, label, brace)
 
         return consts
 
@@ -696,10 +749,21 @@ class Parser:
                 return consts
 
         if iden is None and consts is None:
-            return Error()
+            return self.unexpected("identifier or `{`")
 
         assert not isinstance(consts, Error)
         return EnumType(token, is_const, iden, consts)
+
+    def invalid_field(self, field: Decl) -> Error:
+        if isinstance(field, EnumDecl):
+            token = field.enum_type.token
+        elif isinstance(field, StructDecl):
+            token = field.struct_type.token
+        else:
+            token = field.token
+
+        label = "a struct member has to be a variable"
+        return Error(ErrorCode.E011, label, token)
 
     def struct_field(self) -> Error | Decl:
         field = self.decl(False)
@@ -711,26 +775,31 @@ class Parser:
             return field
 
         if not isinstance(field, ChainDecl):
-            return Error()
+            return self.invalid_field(field)
 
         for decl in field.decls:
             if not isinstance(decl, VarDecl):
-                return Error()
+                return self.invalid_field(decl)
 
             if decl.is_static:
-                return Error()
+                label = "a struct member cannot be `static`"
+                return Error(ErrorCode.E011, label, decl.token)
 
             if decl.init is not None:
-                return Error()
+                label = "a struct member cannot have an initializer"
+                return Error(ErrorCode.E011, label, decl.token)
 
         return field
 
     def struct_fields(self) -> Error | list[Decl]:
-        self.expect(Tag.punct, "{")
+        brace = self.expect(Tag.punct, "{")
 
         fields = []
 
         while not self.match(Tag.punct, "}"):
+            if self.check(Tag.eof, None):
+                return self.unexpected("`}`")
+
             field = self.struct_field()
 
             if isinstance(field, Error):
@@ -739,16 +808,22 @@ class Parser:
             fields.append(field)
 
         if len(fields) == 0:
-            return Error()
+            label = "a struct needs at least one member"
+            return Error(ErrorCode.E011, label, brace)
 
         return fields
 
     def struct_type(self, is_const: bool) -> Error | StructType:
         token = self.expect(Tag.keyword, "struct")
 
-        iden = None
-        if self.check(Tag.iden, None):
-            iden = self.token_str(self.expect(Tag.iden, None))
+        if not self.check(Tag.iden, None):
+            if self.check(Tag.punct, "{"):
+                label = "anonymous structs are not supported"
+                return Error(ErrorCode.E006, label, token)
+
+            return self.unexpected("identifier")
+
+        iden = self.token_str(self.expect(Tag.iden, None))
 
         fields = None
         if self.check(Tag.punct, "{"):
@@ -756,9 +831,6 @@ class Parser:
 
             if isinstance(fields, Error):
                 return fields
-
-        if iden is None and fields is None:
-            return Error()
 
         assert not isinstance(fields, Error)
         return StructType(token, is_const, iden, fields)
@@ -801,7 +873,7 @@ class Parser:
                 return elem_count
 
         if not self.match(Tag.punct, "]"):
-            return Error()
+            return self.unexpected("`]`")
 
         if self.check(Tag.punct, "["):
             new_base_type = self.arr_type(base_type)
@@ -810,7 +882,8 @@ class Parser:
                 return new_base_type
 
             if new_base_type.elem_count is None:
-                return Error()
+                label = "only the first array dimension can be omitted"
+                return Error(ErrorCode.E023, label, new_base_type.token)
 
             base_type = new_base_type
 
@@ -825,14 +898,17 @@ class Parser:
 
         if isinstance(var_type, VoidType) and \
            not self.check(Tag.punct, "*"):
-            return Error()
+            label = "a parameter cannot have type `void`"
+            return Error(ErrorCode.E023, label, var_type.token)
 
         var_type = self.ptr_type(var_type)
-        if isinstance(var_type, Error):
-            return var_type
 
         if not self.check(Tag.iden, None):
-            return Error()
+            if self.check(Tag.punct, ",") or self.check(Tag.punct, ")"):
+                label = "parameters without a name are not supported"
+                return Error(ErrorCode.E006, label, self.peek())
+
+            return self.unexpected("identifier")
 
         token = self.fetch()
         iden = self.token_str(token)
@@ -868,7 +944,7 @@ class Parser:
                 break
 
         if not self.match(Tag.punct, ")"):
-            return Error()
+            return self.unexpected("`,` or `)`")
 
         return FunType(token, ret_type, params)
 
@@ -887,12 +963,11 @@ class Parser:
             return base_type
 
         base_type = self.ptr_type(base_type)
-        if isinstance(base_type, Error):
-            return base_type
 
         if self.check(Tag.punct, "["):
             if isinstance(base_type, VoidType):
-                return Error()
+                label = "an array cannot have elements of type `void`"
+                return Error(ErrorCode.E023, label, base_type.token)
 
             base_type = self.arr_type(base_type)
 
@@ -914,9 +989,12 @@ class Parser:
     def var_decl(self,
                  is_static: bool,
                  var_type: Type,
-                 token: Token) -> Error | Decl:
+                 token: Token) -> Error | VarDecl:
         if isinstance(var_type, VoidType):
-            return Error()
+            iden = self.token_str(token)
+            label = f"variable `{iden}` cannot have type `void`"
+
+            return Error(ErrorCode.E023, label, var_type.token)
 
         if self.check(Tag.punct, "["):
             arr_type = self.arr_type(var_type)
@@ -948,7 +1026,7 @@ class Parser:
             init
         )
 
-    def fun_def(self, decl: FunDecl) -> Error | Decl:
+    def fun_def(self, decl: FunDecl) -> Error | FunDecl:
         body = self.compound_stmt()
 
         if isinstance(body, Error):
@@ -957,7 +1035,7 @@ class Parser:
         decl.body = body
         return decl
 
-    def fun_decl(self, ret_type: Type, token: Token) -> Error | Decl:
+    def fun_decl(self, ret_type: Type, token: Token) -> Error | FunDecl:
         fun_type = self.fun_type(ret_type)
         if isinstance(fun_type, Error):
             return fun_type
@@ -965,42 +1043,87 @@ class Parser:
         iden = self.token_str(token)
         return FunDecl(token, fun_type, iden, None)
 
-    def tag_decl(self, is_static: bool, base_type: Type) -> Error | Decl:
+    def tag_decl(self,
+                 is_static: bool,
+                 base_type: Type) -> Error | EnumDecl | StructDecl:
         if not isinstance(base_type, (EnumType, StructType)):
-            return Error()
+            label = "declaration declares nothing"
+            return Error(ErrorCode.E011, label, base_type.token)
+
+        kind = "enum" if isinstance(base_type, EnumType) else "struct"
 
         if is_static:
-            return Error()
+            label = f"a `{kind}` declaration cannot be `static`"
+            return Error(ErrorCode.E011, label, base_type.token)
 
         if base_type.is_const:
-            return Error()
+            label = f"a `{kind}` declaration cannot be `const`"
+            return Error(ErrorCode.E011, label, base_type.token)
 
         if isinstance(base_type, EnumType):
             if base_type.consts is None:
-                return Error()
+                label = "an enum has to be declared with its constants"
+                return Error(ErrorCode.E011, label, base_type.token)
 
             return EnumDecl(base_type)
 
-        if base_type.iden is None:
-            return Error()
-
         return StructDecl(base_type)
+
+    def paren_decl(self,
+                   is_static: bool,
+                   var_type: Type) -> Error | VarDecl:
+        self.expect(Tag.punct, "(")
+
+        depth = 1
+        var_type = self.ptr_type(var_type)
+
+        while self.match(Tag.punct, "("):
+            depth += 1
+            var_type = self.ptr_type(var_type)
+
+        if not self.check(Tag.iden, None):
+            return self.unexpected("identifier")
+
+        token = self.fetch()
+
+        if self.check(Tag.punct, "["):
+            arr_type = self.arr_type(var_type)
+            if isinstance(arr_type, Error):
+                return arr_type
+
+            var_type = arr_type
+
+        for _ in range(depth):
+            if not self.match(Tag.punct, ")"):
+                return self.unexpected("`)`")
+
+            if self.check(Tag.punct, "[") or self.check(Tag.punct, "("):
+                label = "pointers to arrays and to functions are not supported"
+                return Error(ErrorCode.E006, label, self.peek())
+
+        return self.var_decl(is_static, var_type, token)
 
     def var_or_fun_decl(self,
                         is_static: bool,
-                        base_type: Type) -> Error | Decl:
+                        base_type: Type) -> Error | VarDecl | FunDecl:
         var_or_ret_type = self.ptr_type(base_type)
-        if isinstance(var_or_ret_type, Error):
-            return var_or_ret_type
+
+        if self.check(Tag.punct, "("):
+            result = self.paren_decl(is_static, var_or_ret_type)
+            if isinstance(result, Error):
+                return result
+
+            return result
 
         if not self.check(Tag.iden, None):
-            return Error()
+            return self.unexpected("identifier")
 
         token = self.fetch()
 
         if self.check(Tag.punct, "("):
             if is_static:
-                return Error()
+                label = "`static` functions are not supported"
+                return Error(ErrorCode.E006, label, token)
 
             return self.fun_decl(var_or_ret_type, token)
 
@@ -1018,13 +1141,15 @@ class Parser:
 
         if isinstance(base_type, EnumType) and \
            base_type.consts is not None:
-            return Error()
+            label = "an enum cannot be defined in a variable declaration"
+            return Error(ErrorCode.E006, label, base_type.token)
 
         if isinstance(base_type, StructType) and \
            base_type.fields is not None:
-            return Error()
+            label = "a struct cannot be defined in a variable declaration"
+            return Error(ErrorCode.E006, label, base_type.token)
 
-        decls: list[Decl] = []
+        decls: list[VarDecl | FunDecl] = []
 
         while True:
             decl = self.var_or_fun_decl(is_static, base_type)
@@ -1033,8 +1158,14 @@ class Parser:
                 return decl
 
             if isinstance(decl, FunDecl) and self.check(Tag.punct, "{"):
-                if not is_file_scope or len(decls) != 0:
-                    return Error()
+                if not is_file_scope:
+                    label = "a function can only be defined at file scope"
+                    return Error(ErrorCode.E011, label, decl.token)
+
+                if len(decls) != 0:
+                    label = "a function definition cannot follow " \
+                            "other declarators"
+                    return Error(ErrorCode.E011, label, decl.token)
 
                 return self.fun_def(decl)
 
@@ -1044,7 +1175,7 @@ class Parser:
                 break
 
         if not self.match(Tag.punct, ";"):
-            return Error()
+            return self.unexpected("`;`")
 
         if len(decls) == 1:
             return decls[0]
@@ -1053,14 +1184,14 @@ class Parser:
 
     def stmt_cond(self) -> Error | Expr:
         if not self.match(Tag.punct, "("):
-            return Error()
+            return self.unexpected("`(`")
 
         cond_expr = self.expr(0)
         if isinstance(cond_expr, Error):
             return cond_expr
 
         if not self.match(Tag.punct, ")"):
-            return Error()
+            return self.unexpected("`)`")
 
         return cond_expr
 
@@ -1078,7 +1209,7 @@ class Parser:
             return init
 
         if not self.match(Tag.punct, ";"):
-            return Error()
+            return self.unexpected("`;`")
 
         return init
 
@@ -1091,7 +1222,7 @@ class Parser:
             return cond_expr
 
         if not self.match(Tag.punct, ";"):
-            return Error()
+            return self.unexpected("`;`")
 
         return cond_expr
 
@@ -1110,7 +1241,7 @@ class Parser:
             return cond_expr
 
         if not self.match(Tag.punct, ";"):
-            return Error()
+            return self.unexpected("`;`")
 
         return AssertStmt(token, cond_expr)
 
@@ -1120,6 +1251,9 @@ class Parser:
         items = []
 
         while not self.match(Tag.punct, "}"):
+            if self.check(Tag.eof, None):
+                return self.unexpected("`}`")
+
             item: Error | Stmt | Decl
 
             if self.token_is_type_name(self.peek()):
@@ -1146,7 +1280,7 @@ class Parser:
             return expr
 
         if not self.match(Tag.punct, ";"):
-            return Error()
+            return self.unexpected("`;`")
 
         return ExprStmt(token, expr)
 
@@ -1175,7 +1309,7 @@ class Parser:
         token = self.expect(Tag.keyword, "for")
 
         if not self.match(Tag.punct, "("):
-            return Error()
+            return self.unexpected("`(`")
 
         init = self.for_stmt_init()
         if isinstance(init, Error):
@@ -1190,7 +1324,7 @@ class Parser:
             return inc_expr
 
         if not self.match(Tag.punct, ")"):
-            return Error()
+            return self.unexpected("`)`")
 
         then_stmt = self.stmt()
         if isinstance(then_stmt, Error):
@@ -1219,14 +1353,14 @@ class Parser:
             return do_stmt
 
         if not self.match(Tag.keyword, "while"):
-            return Error()
+            return self.unexpected("`while`")
 
         cond_expr = self.stmt_cond()
         if isinstance(cond_expr, Error):
             return cond_expr
 
         if not self.match(Tag.punct, ";"):
-            return Error()
+            return self.unexpected("`;`")
 
         return DoStmt(token, do_stmt, cond_expr)
 
@@ -1234,7 +1368,7 @@ class Parser:
         token = self.expect(Tag.keyword, "break")
 
         if not self.match(Tag.punct, ";"):
-            return Error()
+            return self.unexpected("`;`")
 
         return BreakStmt(token)
 
@@ -1242,7 +1376,7 @@ class Parser:
         token = self.expect(Tag.keyword, "continue")
 
         if not self.match(Tag.punct, ";"):
-            return Error()
+            return self.unexpected("`;`")
 
         return ContinueStmt(token)
 
@@ -1257,7 +1391,7 @@ class Parser:
             return expr
 
         if not self.match(Tag.punct, ";"):
-            return Error()
+            return self.unexpected("`;`")
 
         return ReturnStmt(token, expr)
 

@@ -1,4 +1,5 @@
-from nodes      import Int
+from __future__ import annotations
+
 from value_type import *
 from memory     import *
 from limits     import *

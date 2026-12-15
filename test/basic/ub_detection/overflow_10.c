@@ -1,5 +1,5 @@
 int main() {
-    signed long int x = 4'611'686'018'427'387'904l;
+    signed long int x = 4611686018427387904l;
 
     x *= 2;
 

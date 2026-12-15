@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from enum  import Enum
 
 from error import *
@@ -28,13 +30,19 @@ PUNCTS: list[list[str]] = [
      "<<", ">>", "<=", ">=", "==", "!=", "&&", "||",
      "*=", "/=", "%=", "+=", "-=", "&=", "^=", "|="],
     ["[", "]", "(", ")", "{", "}", ".",
-    "&", "*", "+", "-", "~", "!",
-    "/", "%", "<", ">", "^", "|",
-    "?", ":", ";",
-    "=", ","]
+     "&", "*", "+", "-", "~", "!",
+     "/", "%", "<", ">", "^", "|",
+     "?", ":", ";",
+     "=", ","]
 ]
 
 MAX_KEYWORD_LEN: int = max(len(keyword) for keyword in KEYWORDS)
+
+UNSUPPORTED_CHARS: dict[str, str] = {
+    "'": "character literals are not supported",
+    '"': "string literals are not supported",
+    "#": "the preprocessor is not supported",
+}
 
 
 class Tag(Enum):
@@ -109,14 +117,14 @@ class Tokenizer:
         return False
 
     def invalid(self,
-                line: int,
-                start: int,
-                error: ErrorCode) -> Error:
+                code: ErrorCode,
+                label: str,
+                token: Token) -> Error:
         while self.peek() != '\n' and self.peek() != '\0':
             self.fetch()
 
         self.match("\n")
-        return Error()
+        return Error(code, label, token)
 
     def num_lit(self) -> Error | Token:
         line, start = self.line, self.pos()
@@ -144,7 +152,10 @@ class Tokenizer:
 
         while True:
             if self.peek() == '\0':
-                return self.invalid(line, start, ErrorCode.E001)
+                token = Token(Tag.multi_line_cmt, line, start, start + 2)
+                label = "this comment is never closed with `*/`"
+
+                return self.invalid(ErrorCode.E005, label, token)
 
             if self.fetch() == '*' and self.match('/'):
                 break
@@ -163,7 +174,10 @@ class Tokenizer:
 
         if len(string) <= MAX_KEYWORD_LEN and string in KEYWORDS:
             if string not in SUPPORTED_KEYWORDS:
-                return self.invalid(line, start, ErrorCode.E005)
+                token = Token(Tag.keyword, line, start, end)
+                label = f"`{string}` is not supported"
+
+                return self.invalid(ErrorCode.E006, label, token)
 
             tag = Tag.keyword
         else:
@@ -179,7 +193,20 @@ class Tokenizer:
                 if self.match(punct_str):
                     return Token(Tag.punct, line, start, self.pos())
 
-        return self.invalid(line, start, ErrorCode.E005)
+        char = self.peek()
+        token = Token(Tag.punct, line, start, start + 1)
+
+        if char in UNSUPPORTED_CHARS:
+            label = UNSUPPORTED_CHARS[char]
+            return self.invalid(ErrorCode.E006, label, token)
+
+        if char.isprintable() and not char.isspace():
+            shown = f"`{char}`"
+        else:
+            shown = f"U+{ord(char):04X}"
+
+        label = f"{shown} is not a valid token"
+        return self.invalid(ErrorCode.E007, label, token)
 
     def whitespace(self) -> None:
         while self.is_space(self.peek()):

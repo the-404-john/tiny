@@ -1,7 +1,11 @@
-from tree  import *
-from eval  import *
-from build import *
-from error import *
+from __future__ import annotations
+
+import sys
+
+from tree  import Ast
+from eval  import Eval
+from build import Build
+from error import Error, ErrorCode
 
 
 HELP_MSG = """\
@@ -17,23 +21,26 @@ Arguments:
 
 
 class CLI:
-    def __init__(self, args: list[int]) -> None:
+    def __init__(self, argv: list[str]) -> None:
         self.idx = 1
-        self.args = args
+        self.argv = argv
+
+        self.file_name = ""
 
     def is_cfile(self, word: str | None) -> bool:
         return word is not None and word.endswith(".c")
 
     def peek(self) -> str | None:
-        if self.idx >= len(self.args):
+        if self.idx >= len(self.argv):
             return None
 
-        return self.args[self.idx]
+        return self.argv[self.idx]
 
     def fetch(self) -> str:
         word = self.peek()
-        self.idx += 1
+        assert word is not None
 
+        self.idx += 1
         return word
 
     def check(self, word: str) -> bool:
@@ -51,26 +58,49 @@ class CLI:
         return False
 
     def build(self) -> Error | Ast:
-        if not self.is_cfile(self.peek()):
-            return Error()
+        word = self.peek()
 
-        return Build(self.fetch()).build()
+        if not self.is_cfile(word):
+            print(HELP_MSG, file=sys.stderr)
 
-    def run(self, ast: Ast, is_debug: bool) -> Error | None:
+            if word is None:
+                return Error(ErrorCode.E001, "missing source file")
+
+            return Error(ErrorCode.E001, f"`{word}` is not a `.c` file")
+
+        self.file_name = self.fetch()
+
+        word = self.peek()
+        if word is not None:
+            print(HELP_MSG, file=sys.stderr)
+            return Error(ErrorCode.E001, f"unexpected argument `{word}`")
+
+        return Build(self.file_name).build()
+
+    def run(self, ast: Ast, is_debug: bool) -> Error | int:
         try:
-            return Eval(ast, True).evaluate()
+            result = Eval(ast, is_debug).evaluate()
         except KeyboardInterrupt:
-            return Error()
+            return Error(ErrorCode.E049)
 
-    def cmd_help(self) -> Error | None:
+        if isinstance(result, Error):
+            return result.source(self.file_name, ast.buf)
+
+        return result
+
+    def cmd_help(self) -> Error | int:
         self.expect("help")
 
+        word = self.peek()
+
+        if word is not None:
+            print(HELP_MSG, file=sys.stderr)
+            return Error(ErrorCode.E001, f"unexpected argument `{word}`")
+
         print(HELP_MSG)
+        return 0
 
-        if self.peek() is not None:
-            return Error()
-
-    def cmd_check(self) -> Error | None:
+    def cmd_check(self) -> Error | int:
         self.expect("check")
 
         ast = self.build()
@@ -78,7 +108,9 @@ class CLI:
         if isinstance(ast, Error):
             return ast
 
-    def cmd_debug(self) -> Error | None:
+        return 0
+
+    def cmd_debug(self) -> Error | int:
         self.expect("debug")
 
         ast = self.build()
@@ -88,7 +120,7 @@ class CLI:
 
         return self.run(ast, True)
 
-    def cmd_eval(self) -> Error | None:
+    def cmd_eval(self) -> Error | int:
         ast = self.build()
 
         if isinstance(ast, Error):
@@ -96,7 +128,8 @@ class CLI:
 
         return self.run(ast, False)
 
-    def exec(self) -> Error | None:
+    def exec(self) -> Error | int:
+        # The exit status: what main returned, 0 for check and help
         if self.check("help"):
             return self.cmd_help()
 

@@ -1,0 +1,68 @@
+test = "compile"
+expect = "failure"
+
+compilers = ["gcc", "clang", "tinycc", "tiny"]
+
+[compilers_flags]
+gcc = [
+    "-std=c23",
+    "-pedantic-errors",
+    "-Wvla",
+    "-Werror=vla",
+    "-Wno-sizeof-array-argument",
+    "-Wno-sizeof-array-decay",
+    "-fsyntax-only",
+]
+
+clang = [
+    "-std=c23",
+    "-pedantic-errors",
+    "-Wvla",
+    "-Werror=vla",
+    "-Wno-unused-value",
+    "-Wno-literal-conversion",
+    "-Wno-null-conversion",
+    "-Wno-pointer-bool-conversion",
+    "-Wno-invalid-unevaluated-string",
+    "-Wno-default-const-init-var-unsafe",
+    "-Wno-sizeof-array-argument",
+    "-Wno-sizeof-array-decay",
+    "-Wno-constant-logical-operand",
+    "-fsyntax-only",
+]
+
+tinycc = [
+    "-o",
+    "/dev/null",
+    "--no-trace-triggers"
+]
+
+tiny = [
+    "check"
+]
+
+[exceptions]
+gcc = [
+    "regres/bad/assert-override.c"
+]
+
+clang = [
+    "regres/bad/assert-override.c"
+]
+
+tinycc = [
+    # Not supported: nullptr
+    "regres/bad/null-redeclare-enum.c",
+    "regres/bad/null-redeclare-field.c",
+    "regres/bad/null-redeclare-fun.c",
+    "regres/bad/null-redeclare-struct.c",
+    "regres/bad/null-redeclare-variable.c"
+]
+
+tiny = [
+    # Not checked: assignment to a struct with a const member
+    "regres/bad/struct-const-field-copy.c",
+
+    # Not checked: char and signed char are different types
+    "regres/bad/ptr-diff-char-schar.c"
+]

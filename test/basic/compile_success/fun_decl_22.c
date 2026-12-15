@@ -5,5 +5,3 @@ int foo( const int * const * const ptr ) {
 int main() {
     return 0;
 }
-
-

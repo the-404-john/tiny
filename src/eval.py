@@ -1,13 +1,29 @@
-from nodes   import *
-from tree    import *
-from value   import *
-from memory  import *
-from scope   import *
-from limits  import *
-from convert import *
+from __future__ import annotations
+
+from typing     import NamedTuple
+
+from nodes      import *
+from tree       import *
+from value      import *
+from value_type import *
+from memory     import *
+from scope      import *
+from convert    import *
+from cursor     import *
+from arith      import *
+from limits     import *
+from trace      import *
+from error      import *
 
 
-RELATIONAL_OPS = ["<=", ">=", "==", "!="]
+NUM_VAL = (BoolVal, IntVal)
+
+AnyCastExpr = CastExpr | ImplCastExpr
+
+
+class NamedMember(NamedTuple):
+    iden: str
+    member: Member
 
 
 class Control:
@@ -27,39 +43,306 @@ class Return(Control):
         self.val = val
 
 
-class Eval:
+class Eval(Arith):
     def __init__(self, ast: Ast, is_debug: bool) -> None:
         self.ast = ast
         self.scope = Scope()
 
+        self.structs: dict[StructTag, StructValType] = dict()
+
         self.is_debug = is_debug
+        self.trace = Trace(ast.buf, self.scope)
 
-    def is_true(self, val: RVal) -> bool:
-        if isinstance(val, BoolVal):
-            return val.val
+    def convert(self,
+            val: Error | Result | None,
+            new_type: ValType) -> Error | RVal | None:
+        if isinstance(new_type, VoidValType):
+            return None
 
-        if isinstance(val, (IntVal, EnumVal)):
-            return val.val != 0
+        if isinstance(val, LVal):
+            if isinstance(val.val_type, ArrValType):
+                assert isinstance(new_type, PtrValType)
+                return PtrVal((val.root, val.offset), new_type)
 
-        if isinstance(val, PtrVal):
-            return val.val is not None
+            val = self.load(val)
+            if isinstance(val, Error):
+                return val
 
-        assert False
+        assert isinstance(val, RVal)
 
-    def is_assign_op(self, op: Bin) -> bool:
-        string = op.value
-        return string.endswith("=") and string not in RELATIONAL_OPS
+        if isinstance(val, ArrVal):
+            assert isinstance(new_type, PtrValType)
 
-    def create_rval(self, val: Result) -> Error | RVal:
-        if isinstance(val, RVal):
+            temp = Convert().to_mem(val)
+            self.scope.own_temp(temp)
+
+            return PtrVal((temp, 0), new_type)
+
+        if isinstance(new_type, BoolValType):
+            if isinstance(val, PtrVal):
+                result = self.ptr_check(val)
+                if isinstance(result, Error):
+                    return result
+
+            return self.to_bool(val)
+
+        if isinstance(new_type, IntValType):
+            return self.to_int(val, new_type)
+
+        if isinstance(new_type, (PtrValType, NullValType)):
+            assert isinstance(val, PtrVal)
+            return PtrVal(val.val, new_type)
+
+        if isinstance(new_type, StructValType):
+            assert isinstance(val, StructVal)
             return val
 
-        if isinstance(val.val_type, ArrValType):
-            return PtrVal(
-                (val, 0), PtrValType(val.val_type.base)
-            )
+        raise AssertionError()
 
-        return Convert().to_val(val)
+    def ptr_check(self, val: PtrVal) -> Error | None:
+        if val.val is not None and not val.val[0].root.is_alive:
+            label = "the object it points to no longer exists"
+            return Error(ErrorCode.E041, label)
+
+        return None
+
+    def arr_span(self,
+                 val_type: ValType,
+                 byte_idx: int,
+                 elem_type: ValType) -> tuple[int, int] | None:
+        if val_type_eq(val_type, elem_type):
+            if byte_idx == 0 or byte_idx == val_type.size:
+                return 0, val_type.size
+
+            return None
+
+        if isinstance(val_type, ArrValType):
+            base_type = val_type.base_type
+
+            if val_type_eq(base_type, elem_type):
+                if 0 <= byte_idx <= val_type.size:
+                    return 0, val_type.size
+
+                return None
+
+            idx, rest = divmod(byte_idx, base_type.size)
+
+            if idx == val_type.length and rest == 0:
+                idx, rest = idx - 1, base_type.size
+
+            if not (0 <= idx < val_type.length):
+                return None
+
+            span = self.arr_span(base_type, rest, elem_type)
+            if span is None:
+                return None
+
+            start = idx * base_type.size
+            return start + span[0], start + span[1]
+
+        if isinstance(val_type, StructValType):
+            assert val_type.members is not None
+            members = val_type.members.values()
+
+            for is_end in (False, True):
+                for member in members:
+                    start = member.byte_idx
+                    end = start + member.val_type.size
+
+                    if is_end:
+                        is_in = byte_idx == end
+                    else:
+                        is_in = start <= byte_idx < end
+
+                    if not is_in:
+                        continue
+
+                    span = self.arr_span(
+                        member.val_type, byte_idx - start, elem_type
+                    )
+
+                    if span is not None:
+                        return start + span[0], start + span[1]
+
+            return None
+
+        return None
+
+    def ptr_base_type(self, val: PtrVal) -> ValType:
+        assert isinstance(val.val_type, PtrValType)
+        return val.val_type.base_type
+
+    def ptr_span(self, val: PtrVal) -> tuple[int, int]:
+        assert val.val is not None
+
+        block, offset = val.val
+        base_type = self.ptr_base_type(val)
+
+        span = self.arr_span(block.val_type, offset, base_type)
+
+        # NOTE: The span is found from where the pointer points now, a
+        #       pointer does not remember the array it came from. So
+        #       one past the end of an array, which is also where the
+        #       next array or member starts, counts as the start of the
+        #       next one: `int *y = &s.x + 1; *y` reads s.y
+        #
+        #       The pointer was cast to a type the object does not hold:
+        #       only the object's bounds are known, any access through
+        #       it fails the type check (memory.py)
+        if span is None:
+            return 0, block.size()
+
+        return span
+
+    def ptr_add(self, val: PtrVal, idx: int) -> Error | PtrVal:
+        return self.ptr_offset(val, idx, False)
+
+    def ptr_offset(self,
+                   val: PtrVal,
+                   idx: int,
+                   is_access: bool) -> Error | PtrVal:
+        if val.val is None:
+            if is_access:
+                label = "indexing a null pointer"
+            else:
+                label = "arithmetic on a null pointer"
+
+            return Error(ErrorCode.E038, label)
+
+        result = self.ptr_check(val)
+        if isinstance(result, Error):
+            return result
+
+        block, offset = val.val
+        start, end = self.ptr_span(val)
+
+        size = self.ptr_base_type(val).size
+        new_offset = offset + idx * size
+
+        count = (end - start) // size
+
+        if is_access:
+            end -= size
+
+        if not (start <= new_offset <= end):
+            pos = (new_offset - start) // size
+            noun = "element" if count == 1 else "elements"
+
+            if is_access:
+                label = f"element {pos} of an array of {count} {noun}"
+            else:
+                label = f"the pointer would point to element {pos} of an " \
+                        f"array of {count} {noun}"
+
+            return Error(ErrorCode.E039, label)
+
+        return PtrVal((block, new_offset), val.val_type)
+
+    def ptr_diff(self, left: PtrVal, right: PtrVal) -> Error | IntVal:
+        # Both have to point into the same array (C11 6.5.6p9)
+        if left.val is None or right.val is None:
+            return Error(ErrorCode.E038, "subtracting a null pointer")
+
+        for val in (left, right):
+            result = self.ptr_check(val)
+            if isinstance(result, Error):
+                return result
+
+        l_block, l_offset = left.val
+        r_block, r_offset = right.val
+
+        if l_block is not r_block:
+            label = "the pointers point into different objects"
+            return Error(ErrorCode.E042, label)
+
+        size = self.ptr_base_type(left).size
+        diff = l_offset - r_offset
+
+        if diff % size != 0:
+            label = "the pointers are not a whole number of elements apart"
+            return Error(ErrorCode.E042, label)
+
+        return self.int_result(diff // size, max_signed_type())
+
+    def ptr_eq(self, left: PtrVal, right: PtrVal) -> Error | bool:
+        for val in (left, right):
+            result = self.ptr_check(val)
+            if isinstance(result, Error):
+                return result
+
+        if left.val is None or right.val is None:
+            return left.val is None and right.val is None
+
+        l_block, l_offset = left.val
+        r_block, r_offset = right.val
+
+        return l_block is r_block and l_offset == r_offset
+
+    def ptr_rel(self,
+                op: Bin,
+                left: PtrVal,
+                right: PtrVal) -> Error | IntVal:
+        if left.val is None or right.val is None:
+            label = f"`{op.value}` on a null pointer"
+            return Error(ErrorCode.E038, label)
+
+        for val in (left, right):
+            result = self.ptr_check(val)
+            if isinstance(result, Error):
+                return result
+
+        l_block, l_offset = left.val
+        r_block, r_offset = right.val
+
+        if l_block is not r_block:
+            label = "the pointers point into different objects"
+            return Error(ErrorCode.E042, label)
+
+        is_true = compare(op, l_offset, r_offset)
+        return IntVal(int(is_true), default_int_type())
+
+
+    def arr_sub_ptr(self,
+                    node: ArrSubExpr,
+                    is_access: bool) -> Error | PtrVal:
+        base = self.expr(node.base_expr)
+        if isinstance(base, Error):
+            return base
+
+        idx = self.expr(node.idx_expr)
+        if isinstance(idx, Error):
+            return idx
+
+        assert isinstance(base, PtrVal)
+        assert isinstance(idx, IntVal)
+
+        return self.ptr_offset(base, idx.val, is_access)
+
+    def load(self, lval: LVal) -> Error | RVal:
+        val = Convert().to_val(lval)
+        if isinstance(val, Error):
+            return val
+
+        if isinstance(val, PtrVal):
+            result = self.ptr_check(val)
+            if isinstance(result, Error):
+                return result
+
+        return val
+
+    def store(self, lval: LVal, rval: RVal) -> Error | None:
+        return lval.set_sub_mem(0, Convert().to_mem(rval))
+
+    def addr_of(self, lval: LVal) -> PtrVal:
+        val_type = PtrValType(lval.val_type)
+        return PtrVal((lval.root, lval.offset), val_type)
+
+    def deref(self, val: PtrVal) -> Error | LVal:
+        if val.val is None:
+            return Error(ErrorCode.E038, "dereferencing a null pointer")
+
+        block, offset = val.val
+        return block.get_sub_mem(offset, self.ptr_base_type(val))
 
     def void_type(self, node: VoidType) -> ValType:
         return VoidValType()
@@ -75,301 +358,449 @@ class Eval:
 
     def ptr_type(self, node: PtrType) -> ValType:
         base_type = self.create_type(node.base_type)
-
-        if isinstance(base_type, Error):
-            return base_type
-
         return PtrValType(base_type)
 
     def arr_type(self, node: ArrType) -> ValType:
-        assert node.elem_count is not None
+        assert isinstance(node.elem_count, IntExpr)
+        assert node.elem_count.val > 0
 
         base_type = self.create_type(node.base_type)
-
-        if isinstance(base_type, Error):
-            return base_type
-
-        length = self.expr(node.elem_count)
-
-        if isinstance(length, Error):
-            return length
-
-        length = self.create_rval(count)
-
-        if isinstance(length, Error):
-            return length
-
-        return ArrValType(int(length.val), base_type)
+        return ArrValType(node.elem_count.val, base_type)
 
     def enum_type(self, node: EnumType) -> ValType:
         return default_int_type()
 
+    def struct_val_type(self, tag: StructTag) -> StructValType:
+        if tag not in self.structs:
+            self.structs[tag] = StructValType(tag.iden, None)
+
+        return self.structs[tag]
+
+    def define_struct(self, tag: StructTag) -> None:
+        assert tag.fields is not None
+        fields = []
+
+        for field in tag.fields:
+            decls: list[VarDecl | FunDecl]
+
+            if isinstance(field, ChainDecl):
+                decls = field.decls
+            else:
+                assert isinstance(field, VarDecl)
+                decls = [field]
+
+            for decl in decls:
+                assert isinstance(decl, VarDecl)
+
+                field_type = self.create_type(decl.var_type)
+                fields.append((decl.iden, field_type))
+
+        self.struct_val_type(tag).complete(fields)
+
     def struct_type(self, node: StructType) -> ValType:
-        return self.scope.lookup_tag(node.iden)
+        assert node.tag is not None
+        return self.struct_val_type(node.tag)
 
     def create_type(self, node: Type) -> ValType:
         if isinstance(node, VoidType):
-            return self.void_type()
+            return self.void_type(node)
 
         if isinstance(node, BoolType):
-            return self.bool_type()
+            return self.bool_type(node)
 
         if isinstance(node, IntType):
-            return self.int_type()
+            return self.int_type(node)
 
         if isinstance(node, PtrType):
-            return self.ptr_type()
+            return self.ptr_type(node)
 
         if isinstance(node, ArrType):
-            return self.arr_type()
+            return self.arr_type(node)
 
         if isinstance(node, EnumType):
-            return self.enum_type()
+            return self.enum_type(node)
 
         if isinstance(node, StructType):
-            return self.struct_type()
+            return self.struct_type(node)
 
-        assert False
+        raise AssertionError()
 
     def init_arr(self, lval: LVal, node: InitList) -> Error | None:
-        pass
+        val_type = lval.val_type
+        assert isinstance(val_type, ArrValType)
+
+        base_type = val_type.base_type
+
+        for idx, elem in enumerate(node.elems):
+            assert isinstance(elem, (Expr, InitList))
+
+            sub_lval = lval.get_sub_mem(idx * base_type.size, base_type)
+            if isinstance(sub_lval, Error):
+                return sub_lval
+
+            result = self.init(sub_lval, elem)
+            if isinstance(result, Error):
+                return result
+
+        return None
+
+    def member_cursor(self, lval: LVal) -> Cursor[NamedMember]:
+        val_type = lval.val_type
+
+        assert isinstance(val_type, StructValType)
+        assert val_type.members is not None
+
+        return Cursor([
+            NamedMember(iden, member)
+            for iden, member in val_type.members.items()
+        ])
+
+    def init_member(self,
+                    lval: LVal,
+                    node: InitMember,
+                    cur: Cursor[NamedMember]) -> Error | None:
+        field = cur.seek(node.iden)
+        assert not isinstance(field, Error)
+
+        member = field.member
+
+        sub_lval = lval.get_sub_mem(member.byte_idx, member.val_type)
+        if isinstance(sub_lval, Error):
+            return sub_lval
+
+        if node.rec_init is None:
+            assert node.expr is not None
+            return self.init(sub_lval, node.expr)
+
+        sub_cur = self.member_cursor(sub_lval)
+        return self.init_member(sub_lval, node.rec_init, sub_cur)
 
     def init_struct(self, lval: LVal, node: InitList) -> Error | None:
-        pass
+        cur = self.member_cursor(lval)
+
+        for elem in node.elems:
+            if isinstance(elem, InitMember):
+                result = self.init_member(lval, elem, cur)
+                if isinstance(result, Error):
+                    return result
+
+                continue
+
+            assert isinstance(elem, (Expr, InitList))
+
+            field = cur.next()
+            assert not isinstance(field, Error)
+
+            member = field.member
+
+            sub_lval = lval.get_sub_mem(member.byte_idx, member.val_type)
+            if isinstance(sub_lval, Error):
+                return sub_lval
+
+            result = self.init(sub_lval, elem)
+            if isinstance(result, Error):
+                return result
+
+        return None
 
     def init_list(self,
                   lval: LVal,
                   node: InitList) -> Error | None:
-        pass
+        if node.is_braced:
+            lval.zero_init()
 
-    def init_member(self,
-                    lval: LVal,
-                    node: InitMember) -> Error | None:
-        pass
+        if isinstance(lval.val_type, ArrValType):
+            return self.init_arr(lval, node)
 
-    def init(self, lval: LVal, node: Init) -> Error | None:
+        if isinstance(lval.val_type, StructValType):
+            return self.init_struct(lval, node)
+
+        for elem in node.elems:
+            assert isinstance(elem, Expr)
+
+            result = self.init(lval, elem)
+            if isinstance(result, Error):
+                return result
+
+        return None
+
+    def init(self, lval: LVal, node: Expr | InitList) -> Error | None:
         if isinstance(node, InitList):
             return self.init_list(lval, node)
 
-        if isinstance(node, InitMember):
-            return self.init_member(lval, node)
+        val = self.expr(node)
+        if isinstance(val, Error):
+            return val
 
-        assert False
+        assert isinstance(val, RVal)
+        return self.store(lval, val)
 
-    def iden_expr(self, node: IdenExpr) -> Error | LVal:
-        return self.scope.lookup_val(node.iden)
+    def iden_expr(self, node: IdenExpr) -> Result:
+        val = self.scope.lookup_val(node.iden)
+        assert val is not None
 
-    def null_expr(self, node: NullExpr) -> Result:
+        return val
+
+    def null_expr(self, node: NullExpr) -> RVal:
         return PtrVal(None, NullValType())
 
-    def bool_expr(self, node: BoolExpr) -> Result:
+    def bool_expr(self, node: BoolExpr) -> RVal:
         return BoolVal(node.val)
 
-    def int_expr(self, node: IntExpr) -> Error | Result:
-        val = node.val
-        val_type = self.create_type(node.int_type)
+    def int_expr(self, node: IntExpr) -> RVal:
+        val_type = IntValType(
+            DEFAULT_INT_SIZE[node.int_type],
+            Sign.signed == node.sign
+        )
 
-        return IntVal(val, val_type)
+        return IntVal(node.val, val_type)
 
-    def arr_sub_expr(self, node: ArrSubExpr) -> Error | Result:
+    def arr_sub_expr(self, node: ArrSubExpr) -> Error | LVal:
+        val = self.arr_sub_ptr(node, True)
+        if isinstance(val, Error):
+            return val
+
+        return self.deref(val)
+
+    def call_expr(self, node: CallExpr) -> Error | RVal | None:
+        assert isinstance(node.callee_expr, IdenExpr)
+
+        args = []
+        for arg_expr in node.arg_exprs:
+            arg = self.expr(arg_expr)
+
+            if isinstance(arg, Error):
+                return arg
+
+            assert isinstance(arg, RVal)
+            args.append(arg)
+
+        fun = self.scope.lookup_fun(node.callee_expr.iden)
+        assert fun is not None
+
+        if self.is_debug:
+            self.trace.call(node, fun, args)
+
+        val = self.fun_call(fun, args)
+
+        if isinstance(val, PtrVal):
+            result = self.ptr_check(val)
+            if isinstance(result, Error):
+                return result
+
+        return val
+
+    def member_expr(self, node: MemberExpr) -> Error | Result:
         base = self.expr(node.base_expr)
         if isinstance(base, Error):
             return base
 
-        # array decay to pointer
-        assert isinstance(base, PtrVal)
+        if node.is_arrow:
+            assert isinstance(base, PtrVal)
 
-        idx = self.expr(node.idx_expr)
-        if isinstance(idx, Error):
-            return idx
+            base = self.deref(base)
+            if isinstance(base, Error):
+                return base
 
-        assert isinstance(idx, IntVal)
+        if isinstance(base, LVal):
+            val_type = base.val_type
+            assert isinstance(val_type, StructValType)
+            assert val_type.members is not None
 
-        block, _ = base.val
-        offset = idx.val * base.val_type.base_type.size
-        # TODO:
+            member = val_type.members[node.member_iden]
+            return base.get_sub_mem(member.byte_idx, member.val_type)
 
-    def call_expr(self, node: CallExpr) -> Error | Val:
-        self.scope.enter_call()
+        assert isinstance(base, StructVal)
 
-        self.scope.leave_call()
-        pass
+        val = base.val[node.member_iden]
+        if val is None:
+            label = f"member `{node.member_iden}` was never set"
+            return Error(ErrorCode.E043, label, node.token)
 
-    def member_expr(self, node: MemberExpr) -> Error | Result:
-        pass
+        return val
 
-    def compound_expr(self, node: CompoundExpr) -> Error | Result:
-        pass
+    def compound_expr(self, node: CompoundExpr) -> Error | LVal:
+        static_val = self.scope.lookup_static(node)
+        if static_val is not None:
+            return static_val
 
-    def paren_expr(self, node: ParenExpr) -> Error | Result:
-        return self.expr(node.expr)
+        val = MemBlock(self.create_type(node.expr_type))
 
-    def rval_cast_expr(self,
-                      expr: Result,
-                      cast_to_type: ValType) -> Error | Result:
-        val = self.create_rval(expr)
+        if node.is_static:
+            self.scope.declare_static(node, val)
+        else:
+            self.scope.own(val)
 
-        if isinstance(val, Error):
-            return val
-
-        if not val_type_comparible(val.val_type, cast_to_type):
-            return Error()
-
-
-    def ptr_cast_expr(self,
-                      expr: Result,
-                      cast_to_type: ValType) -> Error | Result:
-        pass
-
-    def int_cast_expr(self,
-                      expr: Result,
-                      cast_to_type: ValType) -> Error | Result:
-        pass
-
-    def impl_cast_expr(self, node: ImplCastExpr) -> Error | Result:
-        expr = self.expr(node.expr)
-
-        if isinstance(expr, Error):
-            return expr
-
-        cast_to_type = self.create_type(node.expr_type)
-
-        if node.cast == Cast.to_rval:
-            return self.rval_cast_expr(expr, cast_to_type)
-
-        if node.cast == Cast.to_ptr:
-            return self.ptr_cast_expr(expr, cast_to_type)
-
-        if node.cast == Cast.to_int:
-            return self.int_cast_expr(expr, cast_to_type)
-
-        assert False
-
-    def cast_expr(self, node: CastExpr) -> Error | Result:
-        # TODO:
-
-    def una_pre_inc_expr(self,
-                         node: OpExpr,
-                         expr: Lval) -> Error | Result:
-        val_type = expr.val_type
-        result = self.create_rval(expr)
-
+        result = self.init(val, node.expr)
         if isinstance(result, Error):
             return result
 
-        if isinstance(val_type, BoolVal):
-            pass
+        return val
 
-        if isinstance(val_type, IntVal):
-            pass
+    def paren_expr(self, node: ParenExpr) -> Error | Result | None:
+        return self.expr(node.expr)
 
-        if isinstance(val_type, PtrVal):
-            pass
+    def cast_expr(self, node: AnyCastExpr) -> Error | RVal | None:
+        new_type = self.create_type(node.expr_type)
 
-        pass
+        val = self.expr(node.expr)
+        if isinstance(val, Error):
+            return val
+
+        return self.convert(val, new_type)
+
+    def una_inc_or_dec(self,
+                       node: OpExpr,
+                       lval: LVal,
+                       diff: int) -> Error | tuple[RVal, RVal]:
+        old_rval = self.load(lval)
+        if isinstance(old_rval, Error):
+            return old_rval
+
+        new_rval: Error | RVal | None
+
+        if isinstance(old_rval, PtrVal):
+            new_rval = self.ptr_add(old_rval, diff)
+
+        else:
+            assert isinstance(old_rval, NUM_VAL)
+
+            op_type = self.int_promote(old_rval.val_type)
+            val = self.to_int(old_rval, op_type)
+
+            sum_val = self.int_result(val.val + diff, op_type)
+            if isinstance(sum_val, Error):
+                return sum_val
+
+            new_rval = self.convert(sum_val, lval.val_type)
+
+        if isinstance(new_rval, Error):
+            return new_rval
+
+        assert new_rval is not None
+
+        result = self.store(lval, new_rval)
+        if isinstance(result, Error):
+            return result
+
+        if self.is_debug:
+            self.trace.assign(node, new_rval)
+
+        return old_rval, new_rval
+
+    def una_pre_inc_expr(self,
+                         node: OpExpr,
+                         expr: LVal) -> Error | RVal:
+        result = self.una_inc_or_dec(node, expr, 1)
+        if isinstance(result, Error):
+            return result
+
+        old_rval, new_rval = result
+        return new_rval
 
     def una_pre_dec_expr(self,
                          node: OpExpr,
-                         expr: Lval) -> Error | Result:
-        pass
+                         expr: LVal) -> Error | RVal:
+        result = self.una_inc_or_dec(node, expr, -1)
+        if isinstance(result, Error):
+            return result
+
+        old_rval, new_rval = result
+        return new_rval
 
     def una_post_inc_expr(self,
                           node: OpExpr,
-                          expr: Lval) -> Error | Result:
-        pass
+                          expr: LVal) -> Error | RVal:
+        result = self.una_inc_or_dec(node, expr, 1)
+        if isinstance(result, Error):
+            return result
+
+        old_rval, new_rval = result
+        return old_rval
 
     def una_post_dec_expr(self,
                           node: OpExpr,
-                          expr: Lval) -> Error | Result:
-        pass
+                          expr: LVal) -> Error | RVal:
+        result = self.una_inc_or_dec(node, expr, -1)
+        if isinstance(result, Error):
+            return result
+
+        old_rval, new_rval = result
+        return old_rval
+
+    def una_addof_expr(self, node: OpExpr) -> Error | RVal:
+        expr = node.exprs[0]
+
+        while isinstance(expr, ParenExpr):
+            expr = expr.expr
+
+        if isinstance(expr, ArrSubExpr):
+            return self.arr_sub_ptr(expr, False)
+
+        if isinstance(expr, OpExpr) and expr.op == UnaPre.deref:
+            ptr = self.expr(expr.exprs[0])
+            assert isinstance(ptr, Error | RVal)
+
+            return ptr
+
+        lval = self.expr(expr)
+        if isinstance(lval, Error):
+            return lval
+
+        assert isinstance(lval, LVal)
+        return self.addr_of(lval)
 
     def una_deref_expr(self,
                        node: OpExpr,
-                       expr: RVal) -> Error | Result:
-        pass
+                       expr: RVal) -> Error | LVal:
+        assert isinstance(expr, PtrVal)
+        return self.deref(expr)
 
-    def una_neg_expr(self,
+    def una_int_expr(self,
                      node: OpExpr,
-                     expr: RVal) -> Error | Result:
-        val = -result.val
-        val_type = result.val_type
+                     expr: RVal) -> Error | RVal:
+        assert isinstance(node.op, UnaPre)
+        assert isinstance(expr, IntVal)
 
-        bits = val_type.size * CHAR_BIT_SIZE
-
-        if val_type.signed:
-            max_val = (1 << (bits - 1)) - 1
-
-            if not (-max_val - 1 <= val <= max_val):
-                return Error()
-        else:
-            val %= 1 << bits
-
-        return IntVal(val, val_type)
-
-    def una_bit_neg_expr(self,
-                         node: OpExpr,
-                         expr: RVal) -> Error | Result:
-        bits = result.val_type.size * CHAR_BIT_SIZE
-
-        max_val = (1 << bits) - 1
-        sign_bit = 1 << (bits - 1)
-
-        val = ~result.val & max_val
-        val_type = result.val_type
-
-        if val_type.signed and val & sign_bit:
-            val -= 1 << bits
-
-        return IntVal(val, val_type)
+        return self.una_int(node.op, expr)
 
     def una_bool_neg_expr(self,
                           node: OpExpr,
-                          expr: RVal) -> Error | Result:
-        val = int(self.is_true(expr))
-        val_type = default_int_type()
-
-        return IntVal(val, val_type)
+                          expr: RVal) -> RVal:
+        val = int(not self.is_true(expr))
+        return IntVal(val, default_int_type())
 
     def una_pre_expr(self, node: OpExpr) -> Error | Result:
-        expr = self.expr(node.exprs[0])
+        if node.op == UnaPre.add_of:
+            return self.una_addof_expr(node)
 
+        expr = self.expr(node.exprs[0])
         if isinstance(expr, Error):
             return expr
 
         if node.op == UnaPre.inc:
             assert isinstance(expr, LVal)
-            return self.una_inc_expr(node, expr)
+            return self.una_pre_inc_expr(node, expr)
 
         if node.op == UnaPre.dec:
             assert isinstance(expr, LVal)
             return self.una_pre_dec_expr(node, expr)
-
-        if node.op == UnaPre.add_of:
-            assert isinstance(expr, LVal)
-            return self.una_pre_add_of_expr(node, expr)
 
         assert isinstance(expr, RVal)
 
         if node.op == UnaPre.deref:
             return self.una_deref_expr(node, expr)
 
-        if node.op == UnaPre.pos:
-            return self.una_pos_expr(node, expr)
-
-        if node.op == UnaPre.neg:
-            return self.una_neg_expr(node, expr)
-
-        if node.op == UnaPre.bit_neg:
-            return self.una_bit_neg_expr(node, expr)
+        if node.op in {UnaPre.pos, UnaPre.neg, UnaPre.bit_neg}:
+            return self.una_int_expr(node, expr)
 
         if node.op == UnaPre.bool_neg:
-            return self.una_bool_neg(node, expr)
+            return self.una_bool_neg_expr(node, expr)
 
-        assert False
+        raise AssertionError()
 
     def una_post_expr(self, node: OpExpr) -> Error | Result:
         expr = self.expr(node.exprs[0])
-
         if isinstance(expr, Error):
             return expr
 
@@ -381,95 +812,7 @@ class Eval:
         if node.op == UnaPost.dec:
             return self.una_post_dec_expr(node, expr)
 
-        assert False
-
-    def bin_ptr_add_expr(self,
-                         node: OpExpr,
-                         left: RVal,
-                         right: RVal) -> Error | RVal:
-        assert (
-            isinstance(left, IntVal) and isinstance(right, PtrVal)
-            or
-            isinstance(left, PtrVal) and isinstance(right, IntVal)
-        )
-
-        if isinstance(left, PtrVal):
-            ptr_val, int_val = left, right
-        else:
-            ptr_val, int_val = right, left
-
-        if ptr_val.val is None:
-            return Error()
-
-        block, offset = ptr_val.val
-        new_offset = offset + int_val.val * ptr_val.base_type.size
-
-        if not (0 <= new_offset <= block.size()):
-            return Error()
-
-        val = (block, new_offset)
-        val_type = ptr_val.val_type
-
-        return PtrVal(val, val_type)
-
-    def bin_ptr_sub_expr(self,
-                         node: OpExpr,
-                         left: RVal,
-                         right: RVal) -> Error | RVal:
-        if isinstance(left, PtrVal) and isinstance(right, PtrVal):
-            assert val_type_eq(left, right)
-
-            if left.val is None:
-                return Error()
-
-            if right.val is None:
-                return Error()
-
-            ptr_type = left.val_type
-            assert isinstance(ptr_type, PtrValType)
-
-            l_block, l_offset = left.val
-            r_block, r_offset = right.val
-
-            if l_block is not r_block:
-                return Error()
-
-            val = l_offset - r_offset
-
-            if not (0 <= val <= block.size()):
-                return Error()
-
-            val //= ptr_type.base_type.size
-            val_type = max_int_type()
-
-            return IntVal(val, val_type)
-
-        assert (
-            isinstance(left, IntVal) and isinstance(right, PtrVal)
-            or
-            isinstance(left, PtrVal) and isinstance(right, IntVal)
-        )
-
-        if isinstance(left, IntVal):
-            left.val = -left.val
-        else:
-            right.val = -right.val
-
-        return self.bin_ptr_add_expr(left, right)
-
-    def bin_ptr_eq_expr(self, left: PtrVal, right: PtrVal) -> Rval:
-        val_type = default_int_type()
-
-        if left.val is None or right.val is None:
-            val = int((left.val is None) == (right.val is None))
-
-        else:
-            l_block, l_offset = left.val
-            r_block, r_offset = right.val
-
-            val = int(l_block is r_block and l_offset == r_offset)
-
-        return IntVal(val, val_type)
+        raise AssertionError()
 
     def bin_ptr_expr(self,
                      op: Bin,
@@ -477,48 +820,35 @@ class Eval:
                      left: RVal,
                      right: RVal) -> Error | RVal:
         if op == Bin.add:
-            return self.bin_ptr_add_expr(node, left, right)
+            if isinstance(left, PtrVal):
+                assert isinstance(right, IntVal)
+                return self.ptr_add(left, right.val)
 
-        if op == Bin.sub:
-            return self.bin_ptr_sub_expr(node, left, right)
+            assert isinstance(left, IntVal)
+            assert isinstance(right, PtrVal)
+
+            return self.ptr_add(right, left.val)
 
         assert isinstance(left, PtrVal)
+
+        if op == Bin.sub:
+            if isinstance(right, PtrVal):
+                return self.ptr_diff(left, right)
+
+            assert isinstance(right, IntVal)
+            return self.ptr_add(left, -right.val)
+
         assert isinstance(right, PtrVal)
 
-        if op == Bin.eq:
-            return self.bin_ptr_eq_expr(left, right)
+        if op == Bin.eq or op == Bin.ne:
+            is_eq = self.ptr_eq(left, right)
+            if isinstance(is_eq, Error):
+                return is_eq
 
-        if op == Bin.ne:
-            return not self.bin_ptr_eq_expr(left, right)
+            val = int(is_eq == (op == Bin.eq))
+            return IntVal(val, default_int_type())
 
-        if left.val is None:
-            return Error()
-
-        if right.val is None:
-            return Error()
-
-        l_block, l_offset = left.val
-        r_block, r_offset = right.val
-
-        if l_block is not r_block:
-            return Error()
-
-        if op == Bin.lt:
-            val = int(l_offset < r_offset)
-
-        elif op == Bin.gt:
-            val = int(l_offset > r_offset)
-
-        elif op == Bin.le:
-            val = int(l_offset <= r_offset)
-
-        else:
-            assert op == Bin.ge
-            val = int(l_offset >= r_offset)
-
-        val_type = default_int_type()
-
-        return IntVal(val, val_type)
+        return self.ptr_rel(op, left, right)
 
     def bin_rval_expr(self,
                       op: Bin,
@@ -528,121 +858,40 @@ class Eval:
         if isinstance(left, PtrVal) or isinstance(right, PtrVal):
             return self.bin_ptr_expr(op, node, left, right)
 
-        val_type = left.val_type
-
         assert isinstance(left, IntVal)
         assert isinstance(right, IntVal)
 
-        assert val_type_eq(left.val_type, right.val_type)
+        return self.bin_int(op, left, right)
 
-        if op == Bin.add:
-            val = left.val + right.val
-
-        elif op == Bin.sub:
-            val = left.val - right.val
-
-        elif op == Bin.mul:
-            val = left.val * right.val
-
-        elif op == Bin.div:
-            if right.val == 0:
-                return Error()
-
-            val = left.val // right.val
-
-        elif op == Bin.mod:
-            if right.val == 0:
-                return Error()
-
-            val = left.val - right.val * (left.val // right.val)
-
-        elif op == Bin.lt:
-            val = int(left.val < right.val)
-
-        elif op == Bin.gt:
-            val = int(left.val > right.val)
-
-        elif op == Bin.le:
-            val = int(left.val <= right.val)
-
-        elif op == Bin.ge:
-            val = int(left.val >= right.val)
-
-        elif op == Bin.eq:
-            val = int(left.val == right.val)
-
-        elif op == Bin.ne:
-            val = int(left.val != right.val)
-
-        elif op == Bin.shl:
-            if right.val < 0:
-                return Error()
-
-            if right.val >= val_type * CHAR_BIT_SIZE:
-                return Error()
-
-            val = left.val << right.val
-
-        elif op == Bin.shr:
-            if right.val < 0:
-                return Error()
-
-            if right.val >= right.val_type * CHAR_BIT_SIZE:
-                return Error()
-
-            val = left.val >> right.val
-
-        elif op == Bin.bit_and:
-            val = left.val & right.val
-
-        elif op == Bin.bit_or:
-            val = left.val | right.val
-
-        else:
-            assert op == Bin.bit_xor
-            val = left.val ^ right.val
-
-        if val_type.signed:
-            max_val = (1 << (val_type.size * CHAR_BIT_SIZE - 1)) - 1
-
-            if not (-max_val - 1 <= val <= max_val):
-                return Error()
-        else:
-            val %= 1 << val_type.size * CHAR_BIT_SIZE
-
-        return IntVal(val, val_type)
-
-    def bin_bool_and_expr(self, node: OpExpr) -> Error | Result:
+    def bin_bool_and_expr(self, node: OpExpr) -> Error | RVal:
         val = 1
         val_type = default_int_type()
 
         for expr in node.exprs:
-            expr = self.expr(expr)
+            operand = self.expr(expr)
+            if isinstance(operand, Error):
+                return operand
 
-            if isinstance(expr, Error):
-                return expr
+            assert isinstance(operand, RVal)
 
-            assert isinstance(expr, RVal)
-
-            if not self.is_true(expr):
+            if not self.is_true(operand):
                 val = 0
                 break
 
         return IntVal(val, val_type)
 
-    def bin_bool_or_expr(self, node: OpExpr) -> Error | Result:
+    def bin_bool_or_expr(self, node: OpExpr) -> Error | RVal:
         val = 0
         val_type = default_int_type()
 
         for expr in node.exprs:
-            expr = self.expr(expr)
+            operand = self.expr(expr)
+            if isinstance(operand, Error):
+                return operand
 
-            if isinstance(expr, Error):
-                return expr
+            assert isinstance(operand, RVal)
 
-            assert isinstance(expr, RVal)
-
-            if self.is_true(expr):
+            if self.is_true(operand):
                 val = 1
                 break
 
@@ -651,70 +900,101 @@ class Eval:
     def bin_assign_expr(self,
                         node: OpExpr,
                         left: LVal,
-                        right: RVal) -> Error | Result:
-        # TODO:
+                        right: RVal) -> Error | RVal:
+        result = self.store(left, right)
+        if isinstance(result, Error):
+            return result
+
+        if self.is_debug:
+            self.trace.assign(node, right)
+
+        return right
+
+    # ---
+    def bin_compound_assign_expr(self,
+                                 node: OpExpr,
+                                 left: LVal,
+                                 right: RVal) -> Error | RVal:
+        assert isinstance(node.op, Bin)
+        op = BIN_ASSIGN[node.op]
+
+        old = self.load(left)
+        if isinstance(old, Error):
+            return old
+
+        new: Error | RVal | None
+
+        assert isinstance(right, IntVal)
+
+        if isinstance(old, PtrVal):
+            if op == Bin.add:
+                new = self.ptr_add(old, right.val)
+            else:
+                new = self.ptr_add(old, -right.val)
+
+        else:
+            assert isinstance(old, (BoolVal, IntVal))
+
+            if op == Bin.shl or op == Bin.shr:
+                op_type = self.int_promote(old.val_type)
+            else:
+                op_type = right.val_type
+
+            op_val = self.bin_int(op, self.to_int(old, op_type), right)
+            if isinstance(op_val, Error):
+                return op_val
+
+            new = self.convert(op_val, left.val_type)
+
+        if isinstance(new, Error):
+            return new
+
+        assert new is not None
+
+        result = self.store(left, new)
+        if isinstance(result, Error):
+            return result
+
+        if self.is_debug:
+            self.trace.assign(node, new)
+
+        return new
 
     def bin_expr(self, node: OpExpr) -> Error | Result:
+        assert isinstance(node.op, Bin)
+
         if node.op == Bin.bool_and:
             return self.bin_bool_and_expr(node)
 
         if node.op == Bin.bool_or:
             return self.bin_bool_or_expr(node)
 
-        l = self.expr(node.exprs[0])
-        if isinstance(l, Error):
-            return l
+        left = self.expr(node.exprs[0])
+        if isinstance(left, Error):
+            return left
 
-        r  = self.expr(node.exprs[1])
-        if isinstance(r, Error):
-            return r
+        right = self.expr(node.exprs[1])
+        if isinstance(right, Error):
+            return right
 
-        if not self.is_assign_op(node.op):
-            assert isinstance(l, RVal)
-            assert isinstance(r, RVal)
-            return self.bin_rval_expr(node.op, node, l, r)
+        if node.op == Bin.assign:
+            assert isinstance(left, LVal)
+            assert isinstance(right, RVal)
 
-        assert isinstance(left, LVal)
+            return self.bin_assign_expr(node, left, right)
+
+        if node.op in BIN_ASSIGN:
+            assert isinstance(left, LVal)
+            assert isinstance(right, RVal)
+
+            return self.bin_compound_assign_expr(node, left, right)
+
+        assert isinstance(left, RVal)
         assert isinstance(right, RVal)
 
-        rval_l = self.create_rval(l)
+        return self.bin_rval_expr(node.op, node, left, right)
 
-        if node.op == Bin.add_assign:
-            r = self.bin_rval_expr(Bin.add, node, rval_l, r)
-
-        elif node.op == Bin.sub_assign:
-            r = self.bin_rval_expr(Bin.sub, node, rval_l, r)
-
-        elif node.op == Bin.mul_assign:
-            r = self.bin_rval_expr(Bin.mul, node, rval_l, r)
-
-        elif node.op == Bin.div_assign:
-            r = self.bin_rval_expr(Bin.div, node, rval_l, r)
-
-        elif node.op == Bin.mod_assign:
-            r = self.bin_rval_expr(Bin.mod, node, rval_l, r)
-
-        elif node.op == Bin.shl_assign:
-            r = self.bin_rval_expr(Bin.shl, node, rval_l, r)
-
-        elif node.op == Bin.shr_assign:
-            r = self.bin_rval_expr(Bin.shr, node, rval_l, r)
-
-        elif node.op == Bin.bit_and_assign:
-            r = self.bin_rval_expr(Bin.bit_and, node, rval_l, r)
-
-        elif node.op == Bin.bit_or_assign:
-            r = self.bin_rval_expr(Bin.bit_or, node, rval_l, r)
-
-        elif node.op == Bin.bit_xor_assign:
-            r = self.bin_rval_expr(Bin.bit_xor, node, rval_l, r)
-
-        if isinstance(r, Error):
-            return r
-
-        return self.bin_assign_expr(node, l, r)
-
-    def op_expr(self, node: OpExpr) -> Error | Val:
+    def op_expr(self, node: OpExpr) -> Error | Result:
         if isinstance(node.op, UnaPre):
             return self.una_pre_expr(node)
 
@@ -724,48 +1004,39 @@ class Eval:
         if isinstance(node.op, Bin):
             return self.bin_expr(node)
 
-        assert False
+        raise AssertionError()
 
-    def cond_expr(self, node: CondExpr) -> Error | Val:
+    def cond_expr(self, node: CondExpr) -> Error | Result | None:
         cond = self.expr(node.cond_expr)
-
         if isinstance(cond, Error):
             return cond
 
         assert isinstance(cond, RVal)
 
         if self.is_true(cond):
-            result = self.expr(node.then_expr)
-        else:
-            result = self.expr(node.else_expr)
+            return self.expr(node.then_expr)
 
-        if isinstance(result, Error):
-            return result
+        return self.expr(node.else_expr)
 
-        assert isinstance(result, RVal)
-        return result
-
-    def comma_expr(self, node: CommaExpr) -> Error | Result:
+    def comma_expr(self, node: CommaExpr) -> Error | Result | None:
         result = self.expr(node.l_expr)
-
         if isinstance(result, Error):
             return result
 
-        result = self.expr(node.r_expr)
-
-        if isinstance(result, Error):
-            return result
-
-        assert isinstance(result, RVal)
-        return result
+        return self.expr(node.r_expr)
 
     def sizeof_expr(self, node: SizeofExpr) -> Error | Result:
-        val = self.create_type(node.type_name).size
-        val_type = max_int_type()
+        val_type = self.create_type(node.type_name)
+        return IntVal(val_type.size, max_unsigned_type())
 
-        return IntVal(val, val_type)
+    def expr(self, node: Expr) -> Error | Result | None:
+        result = self._expr(node)
+        if isinstance(result, Error):
+            return result.at(node.token)
 
-    def expr(self, node: Expr) -> Error | Result:
+        return result
+
+    def _expr(self, node: Expr) -> Error | Result | None:
         if isinstance(node, IdenExpr):
             return self.iden_expr(node)
 
@@ -793,10 +1064,7 @@ class Eval:
         if isinstance(node, ParenExpr):
             return self.paren_expr(node)
 
-        if isinstance(node, ImplCastExpr):
-            return self.impl_cast_expr(node)
-
-        if isinstance(node, CastExpr):
+        if isinstance(node, AnyCastExpr):
             return self.cast_expr(node)
 
         if isinstance(node, OpExpr):
@@ -811,63 +1079,132 @@ class Eval:
         if isinstance(node, SizeofExpr):
             return self.sizeof_expr(node)
 
-        assert False
+        raise AssertionError()
+
+    def fun_body(self,
+                 fun: FunDecl,
+                 args: list[RVal]) -> Error | RVal | None:
+        params = fun.fun_type.params
+        assert len(args) == len(params)
+
+        for idx, arg in enumerate(args):
+            param = params[idx]
+            val = MemBlock(self.create_type(param.var_type))
+
+            result = self.store(val, arg)
+            if isinstance(result, Error):
+                return result
+
+            self.scope.declare_val(param.iden, val, False)
+
+        assert fun.body is not None
+
+        ctrl = self.compound_guard(fun.body)
+        if isinstance(ctrl, Error):
+            return ctrl
+
+        if isinstance(ctrl, Return):
+            return ctrl.val
+
+        if isinstance(fun.fun_type.ret_type, VoidType):
+            return None
+
+        if fun.iden == "main":
+            return IntVal(0, default_int_type())
+
+        label = f"`{fun.iden}` ends without returning a value"
+        return Error(ErrorCode.E047, label, fun.token)
+
+    def fun_call(self,
+                 fun: FunDecl,
+                 args: list[RVal]) -> Error | RVal | None:
+        self.scope.enter_call()
+        result = self.fun_body(fun, args)
+        self.scope.leave_call()
+
+        return result
 
     def trans_unit_decl(self, node: TransUnitDecl) -> Error | None:
         for decl in node.decls:
-            rv = self.decl(decl)
+            result = self.decl(decl)
+            if isinstance(result, Error):
+                return result
 
-            if isinstance(rv, Error):
-                return rv
+        return None
+
+    def var_init(self, node: VarDecl, lval: LVal) -> Error | None:
+        if node.init is None:
+            return None
+
+        count = len(self.scope.temps)
+        result = self.init(lval, node.init)
+        self.scope.kill_temps(count)
+
+        if isinstance(result, Error):
+            return result
+
+        if self.is_debug:
+            self.trace.init(node, lval)
+
+        return None
+
+    def static_or_global_var_decl(self,
+                                  node: VarDecl) -> Error | None:
+        val = self.scope.lookup_static(node)
+
+        if val is not None:
+            self.scope.declare_val(node.iden, val, True)
+            return None
+
+        val = MemBlock(self.create_type(node.var_type))
+        val.zero_init()
+
+        self.scope.declare_static(node, val)
+        self.scope.declare_val(node.iden, val, True)
+
+        return self.var_init(node, val)
 
     def var_decl(self, node: VarDecl) -> Error | None:
-        block = MemBlock(node.var_type)
+        if node.is_static or self.scope.is_global():
+            return self.static_or_global_var_decl(node)
 
-        if node.init is not None:
-            # TODO:
+        val = MemBlock(self.create_type(node.var_type))
+        self.scope.declare_val(node.iden, val, False)
 
-        self.scope.declare_val(node.iden, block)
+        return self.var_init(node, val)
 
     def chain_decl(self, node: ChainDecl) -> Error | None:
         for decl in node.decls:
-            rv = self.decl(decl)
+            result = self.decl(decl)
+            if isinstance(result, Error):
+                return result
 
-            if isinstance(rv, Error):
-                return rv
+        return None
 
     def fun_decl(self, node: FunDecl) -> Error | None:
-        if node.body is None:
-            return None
+        if node.body is not None:
+            self.scope.declare_fun(node.iden, node)
 
-        self.scope.declare_fun(node.iden, node)
+        return None
 
     def enum_decl(self, node: EnumDecl) -> Error | None:
-        consts = node.enum_type.consts
-
-        if consts is None:
+        if node.enum_type.consts is None:
             return None
 
-        val = IntVal(0, default_int_type())
+        for const in node.enum_type.consts:
+            assert isinstance(const.expr, IntExpr)
 
-        for const in consts:
-            if const.expr is not None:
-                expr = self.expr(const.expr)
+            val = self.int_expr(const.expr)
+            self.scope.declare_val(const.iden, val, False)
 
-                if isinstance(expr, Error):
-                    return expr
-
-                assert isinstance(expr, IntVal)
-                val = expr
-
-            self.scope.declare_val(const.iden, val)
-            val.val += 1
+        return None
 
     def struct_decl(self, node: StructDecl) -> Error | None:
-        val_type = self.create_type(node.struct_type)
-        self.scope.declare_tag(val_type)
+        # NOTE: Already defined, see evaluate
+        return None
 
     def decl(self, node: Decl) -> Error | None:
-        if isinstance(node, TransUinit):
+        if isinstance(node, TransUnitDecl):
             return self.trans_unit_decl(node)
 
         if isinstance(node, VarDecl):
@@ -885,135 +1222,179 @@ class Eval:
         if isinstance(node, StructDecl):
             return self.struct_decl(node)
 
-        assert False
+        raise AssertionError()
 
-    def assert_stmt(self, node: AssertStmt) -> Error | Control | None:
-        cond = self.expr(node.cond_expr)
+    def cond(self, node: Expr) -> Error | bool:
+        count = len(self.scope.temps)
+        val = self.expr(node)
+        self.scope.kill_temps(count)
 
+        if isinstance(val, Error):
+            return val
+
+        assert isinstance(val, RVal)
+        return self.is_true(val)
+
+    def assert_stmt(self, node: AssertStmt) -> Error | None:
+        cond = self.cond(node.cond_expr)
         if isinstance(cond, Error):
             return cond
 
-        assert isinstance(cond, RVal)
+        if not cond:
+            label = "the condition is false"
+            return Error(ErrorCode.E037, label, node.token)
 
-        if not self.is_true(cond):
-            return Error()
+        return None
 
     def compound_guard(self, node: CompoundStmt) -> Error | Control | None:
         for item in node.items:
             ctrl = self._evaluate(item)
 
-            if isinstance(ctrl, Error):
+            if isinstance(ctrl, (Error, Control)):
                 return ctrl
+
+        return None
 
     def compound_stmt(self, node: CompoundStmt) -> Error | Control | None:
         self.scope.push()
-        ctrl = self.compound_guard()
+        ctrl = self.compound_guard(node)
         self.scope.pop()
 
         return ctrl
 
-    def null_stmt(self, node: NullStmt) -> None:
+    def sub_stmt(self, node: Stmt) -> Error | Control | None:
+        # NOTE: An if, a loop and each of their bodies are blocks, also
+        #       without braces (C11 6.8.4p3, 6.8.5p5). A compound literal
+        #       in `if (c) p = (int[]){ 1 };` ends with the body, one in
+        #       the condition with the whole statement. A compound
+        #       statement opens its own frame
+        if isinstance(node, CompoundStmt):
+            return self.compound_stmt(node)
+
+        self.scope.push()
+        ctrl = self.stmt(node)
+        self.scope.pop()
+
+        return ctrl
+
+    def null_stmt(self, node: NullStmt) -> Error | None:
         return None
 
     def expr_stmt(self, node: ExprStmt) -> Error | None:
+        count = len(self.scope.temps)
         result = self.expr(node.expr)
+        self.scope.kill_temps(count)
 
         if isinstance(result, Error):
             return result
 
-    def if_stmt(self, node: IfStmt) -> Error | Control | None:
-        cond = self.expr(node.cond_expr)
+        return None
 
+    def if_guard(self, node: IfStmt) -> Error | Control | None:
+        cond = self.cond(node.cond_expr)
         if isinstance(cond, Error):
             return cond
 
-        assert isinstance(cond, RVal)
-
-        if self.is_true(cond):
-            return self.stmt(node.then_stmt)
+        if cond:
+            return self.sub_stmt(node.then_stmt)
 
         if node.else_stmt is not None:
-            return self.stmt(node.else_stmt)
+            return self.sub_stmt(node.else_stmt)
 
         return None
 
+    def if_stmt(self, node: IfStmt) -> Error | Control | None:
+        self.scope.push()
+        ctrl = self.if_guard(node)
+        self.scope.pop()
+
+        return ctrl
+
     def for_guard(self, node: ForStmt) -> Error | Control | None:
         if node.init is not None:
+            count = len(self.scope.temps)
             init = self._evaluate(node.init)
+            self.scope.kill_temps(count)
 
             if isinstance(init, Error):
                 return init
 
         while True:
-            cond = self.expr(node.cond_expr)
+            if node.cond_expr is not None:
+                cond = self.cond(node.cond_expr)
+                if isinstance(cond, Error):
+                    return cond
 
-            if isinstance(cond, Error):
-                return cond
+                if not cond:
+                    return None
 
-            assert isinstance(cond, RVal)
-
-            if self.is_true(cond):
-                break
-
-            ctrl = self.stmt(node.then_stmt)
-
+            ctrl = self.sub_stmt(node.then_stmt)
             if isinstance(ctrl, (Error, Return)):
                 return ctrl
 
             if isinstance(ctrl, Break):
-                break
+                return None
 
-            inc = self.expr(node.inc_expr)
+            if node.inc_expr is not None:
+                count = len(self.scope.temps)
+                inc = self.expr(node.inc_expr)
+                self.scope.kill_temps(count)
 
-            if isinstance(inc, Error):
-                return inc
+                if isinstance(inc, Error):
+                    return inc
 
     def for_stmt(self, node: ForStmt) -> Error | Control | None:
         self.scope.push()
-        ctrl = self.for_guard()
+        ctrl = self.for_guard(node)
         self.scope.pop()
 
         return ctrl
 
-    def while_stmt(self, node: WhileStmt) -> Error | Control | None:
+    def while_guard(self, node: WhileStmt) -> Error | Control | None:
         while True:
-            cond = self.expr(node.cond_expr)
-
+            cond = self.cond(node.cond_expr)
             if isinstance(cond, Error):
                 return cond
 
-            assert isinstance(cond, RVal)
+            if not cond:
+                return None
 
-            if self.is_true(cond):
-                break
-
-            ctrl = self.stmt(node.then_stmt)
-
+            ctrl = self.sub_stmt(node.then_stmt)
             if isinstance(ctrl, (Error, Return)):
                 return ctrl
 
             if isinstance(ctrl, Break):
-                break
+                return None
+
+    def while_stmt(self, node: WhileStmt) -> Error | Control | None:
+        self.scope.push()
+        ctrl = self.while_guard(node)
+        self.scope.pop()
+
+        return ctrl
+
+    def do_guard(self, node: DoStmt) -> Error | Control | None:
+        while True:
+            ctrl = self.sub_stmt(node.do_stmt)
+            if isinstance(ctrl, (Error, Return)):
+                return ctrl
+
+            if isinstance(ctrl, Break):
+                return None
+
+            cond = self.cond(node.cond_expr)
+            if isinstance(cond, Error):
+                return cond
+
+            if not cond:
+                return None
 
     def do_stmt(self, node: DoStmt) -> Error | Control | None:
-        while True:
-            ctrl = self.stmt(node.then_stmt)
+        self.scope.push()
+        ctrl = self.do_guard(node)
+        self.scope.pop()
 
-            if isinstance(ctrl, (Error, Return)):
-                return ctrl
-
-            if isinstance(ctrl, Break):
-                break
-
-            cond = self.expr(node.cond_expr)
-
-            if isinstance(cond, Error):
-                return cond
-
-            assert isinstance(cond, RVal)
-
-            if self.is_true(cond):
-                break
+        return ctrl
 
     def break_stmt(self, node: BreakStmt) -> Control:
         return Break()
@@ -1022,13 +1403,20 @@ class Eval:
         return Continue()
 
     def return_stmt(self, node: ReturnStmt) -> Error | Control:
-        val = None
+        if node.expr is None:
+            return Return(None)
 
-        if node.expr is not None:
-            val = self.expr(node.expr)
+        count = len(self.scope.temps)
+        val = self.expr(node.expr)
+        self.scope.kill_temps(count)
 
-            if isinstance(val, Error):
-                return val
+        if isinstance(val, Error):
+            return val
+
+        assert isinstance(val, RVal)
+
+        if self.is_debug:
+            self.trace.ret(node, val)
 
         return Return(val)
 
@@ -1066,9 +1454,9 @@ class Eval:
         if isinstance(node, ReturnStmt):
             return self.return_stmt(node)
 
-        assert False
+        raise AssertionError()
 
-    def _evaluate(self, node: Node) -> Error | Result:
+    def _evaluate(self, node: Node) -> Error | Control | Result | None:
         if isinstance(node, Expr):
             return self.expr(node)
 
@@ -1078,26 +1466,31 @@ class Eval:
         if isinstance(node, Stmt):
             return self.stmt(node)
 
-        assert False
+        raise AssertionError()
 
     def evaluate(self) -> Error | int:
-        result = self._evaluate(self.ast.root)
+        try:
+            assert isinstance(self.ast.root, TransUnitDecl)
 
-        if isinstance(result, Error):
-            return result
+            for tag in self.ast.structs:
+                self.define_struct(tag)
 
-        main = self.lookup_fun("main")
+            result = self.trans_unit_decl(self.ast.root)
+            if isinstance(result, Error):
+                return result
 
-        assert isinstance(main.body, CompoundStmt)
-        result = self._evaluate(main.body)
+            main = self.scope.lookup_fun("main")
+            assert main is not None
 
-        if isinstance(result, Error):
-            return result
+            if self.is_debug:
+                self.trace.call(main, main, [])
 
-        if result is None:
-            return 0
+            val = self.fun_call(main, [])
+            if isinstance(val, Error):
+                return val
 
-        assert isinstance(result, IntVal)
-        return result.val
+            assert isinstance(val, IntVal)
+            return val.val
 
-# TODO: static variable
+        except RecursionError:
+            return Error(ErrorCode.E048, "too many nested function calls")

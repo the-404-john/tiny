@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from enum      import Enum
 
 from tokenizer import Token
@@ -17,7 +19,7 @@ class Int(Enum):
 
 
 class Node:
-    pass
+    token: Token
 
 
 class Type(Node):
@@ -115,17 +117,34 @@ class EnumType(Type):
         self.iden = iden
         self.consts = consts
 
+        # NOTE: Set by analysis, the definition that the name means
+        self.tag: EnumType | None = None
+
+
+# NOTE: The struct that a name means. Two blocks can each have their own
+#       struct s, so analysis finds it once, where the type is written,
+#       and all StructTypes that mean the same struct share its StructTag
+class StructTag:
+    def __init__(self, iden: str) -> None:
+        self.iden = iden
+
+        # NOTE: None until the struct is defined
+        self.fields: list[Decl] | None = None
+
 
 class StructType(Type):
     def __init__(self,
                  token: Token,
                  is_const: bool,
-                 iden: str | None,
+                 iden: str,
                  fields: list[Decl] | None) -> None:
         self.token = token
         self.is_const = is_const
         self.iden = iden
         self.fields = fields
+
+        # NOTE: Set by analysis
+        self.tag: StructTag | None = None
 
 
 class Expr(Node):
@@ -143,13 +162,17 @@ class InitList(Init):
         self.token = token
         self.elems = elems
 
+        # NOTE: Analysis sets it to False for a list that it adds where
+        #       the source has no braces
+        self.is_braced = True
+
 
 class InitMember(Init):
     def __init__(self,
                  token: Token,
                  iden: str,
-                 rec_init: Init | None,
-                 expr: Expr | Init | None) -> None:
+                 rec_init: InitMember | None,
+                 expr: Expr | InitList | None) -> None:
         self.token = token
         self.iden = iden
 
@@ -225,9 +248,11 @@ class MemberExpr(Expr):
 class CompoundExpr(Expr):
     def __init__(self,
                  token: Token,
+                 is_static: bool,
                  expr_type: Type,
                  expr: InitList) -> None:
         self.token = token
+        self.is_static = is_static
         self.expr_type = expr_type
         self.expr = expr
 
@@ -239,7 +264,16 @@ class ParenExpr(Expr):
 
 
 class ImplCastExpr(Expr):
-    def __init__(self, expr_type: Type, expr: Expr) -> None:
+    def __init__(self,
+                 token: Token,
+                 is_decay: bool,
+                 expr_type: Type,
+                 expr: Expr) -> None:
+        self.token = token
+
+        # Array converted to a pointer to its first element
+        self.is_decay = is_decay
+
         self.expr_type = expr_type
         self.expr = expr
 
@@ -407,7 +441,7 @@ class VarDecl(Decl):
 
 
 class ChainDecl(Decl):
-    def __init__(self, decls: list[Decl]) -> None:
+    def __init__(self, decls: list[VarDecl | FunDecl]) -> None:
         self.decls = decls
 
 
@@ -437,6 +471,7 @@ class Stmt(Node):
     pass
 
 
+# NOTE: Built-in statement
 class AssertStmt(Stmt):
     def __init__(self, token: Token, cond_expr: Expr) -> None:
         self.token = token
@@ -526,18 +561,18 @@ class ReturnStmt(Stmt):
 
 BIN_ARI = {Bin.add, Bin.sub, Bin.mul, Bin.div, Bin.mod}
 BIN_REL = {Bin.lt, Bin.gt, Bin.le, Bin.ge, Bin.eq, Bin.ne}
-BIN_BIT = {Bin.shl, Bin.shr, Bin.bit_add, Bin.bit_or, Bin.bit_xor}
+BIN_BIT = {Bin.shl, Bin.shr, Bin.bit_and, Bin.bit_or, Bin.bit_xor}
 BIN_LOG = {Bin.bool_and, Bin.bool_or}
 
 BIN_ASSIGN = {
-    Bin.add_assign:     Bin.add
+    Bin.add_assign:     Bin.add,
     Bin.sub_assign:     Bin.sub,
     Bin.mul_assign:     Bin.mul,
     Bin.div_assign:     Bin.div,
     Bin.mod_assign:     Bin.mod,
     Bin.shl_assign:     Bin.shl,
     Bin.shr_assign:     Bin.shr,
-    Bin.bit_and_assign: Bin.bit_add
-    Bin.bit_or_assign:  Bin.bit_or
-    Bin.bit_xor_assign: Bin.bit_xor
+    Bin.bit_and_assign: Bin.bit_and,
+    Bin.bit_or_assign:  Bin.bit_or,
+    Bin.bit_xor_assign: Bin.bit_xor,
 }

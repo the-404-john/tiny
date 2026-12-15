@@ -1,6 +1,8 @@
 test = "compute"
 expect = "success"
 
+compilers = ["gcc", "clang", "tinycc", "tiny"]
+
 [compilers_flags]
 gcc = [
     "-std=c23",
@@ -49,9 +51,23 @@ clang = [
     "-fno-sanitize-recover=all",
 ]
 
+tinycc = [
+    "--run",
+    "--no-trace-triggers"
+]
+
+tiny = [
+]
+
 [exceptions]
 gcc = [
 ]
 
 clang = [
+]
+
+tinycc = [
+]
+
+tiny = [
 ]

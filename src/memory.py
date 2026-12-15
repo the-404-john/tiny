@@ -1,3 +1,6 @@
+from __future__ import annotations
+
+from copy   import copy
 from enum   import Enum
 
 from value_type import *
@@ -34,7 +37,7 @@ class Bytes:
 
     def get(self, byte_idx: int) -> Error | Byte:
         if self.meta[byte_idx] != Flag.init:
-            return Error()
+            return Error(ErrorCode.E043, "the value was never set")
 
         return self.data[byte_idx]
 
@@ -63,10 +66,27 @@ class Bytes:
 
 class MemBlock:
     def __init__(self, val_type: ValType) -> None:
-        self.is_alive = True
         self.val_type = val_type
-
         self.bytes = Bytes(self.val_type.size)
+
+        self.root = self
+
+        self.offset = 0
+        self.is_alive = True
+
+    def zero_init(self) -> None:
+        assert self.root.is_alive
+
+        for idx in range(self.size()):
+            self.bytes.set(self.offset + idx, 0)
+
+    def view(self, byte_idx: int, val_type: ValType) -> MemBlock:
+        block = copy(self)
+
+        block.val_type = val_type
+        block.offset = self.offset + byte_idx
+
+        return block
 
     def is_valid_range(self, byte_idx: int, size: int) -> bool:
         return 0 <= byte_idx and byte_idx + size <= self.size()
@@ -78,7 +98,9 @@ class MemBlock:
 
     def is_uninit(self, byte_idx: int, val_type: ValType) -> bool:
         for offset in range(val_type.size):
-            if self.bytes.get_meta(byte_idx + offset) == Flag.init:
+            meta = self.bytes.get_meta(self.offset + byte_idx + offset)
+
+            if meta == Flag.init:
                 return False
 
         return True
@@ -87,56 +109,59 @@ class MemBlock:
         return self.val_type.size
 
     def kill(self) -> None:
-        self.is_alive = False
+        self.root.is_alive = False
 
     def poison(self, byte_idx: int) -> None:
-        self.bytes.set_meta(byte_idx, Flag.poison)
+        self.bytes.set_meta(self.offset + byte_idx, Flag.poison)
 
     def get(self, byte_idx: int) -> Error | Byte:
-        if not self.is_alive:
-            return Error()
+        if not self.root.is_alive:
+            return Error(ErrorCode.E041, "the object no longer exists")
 
         if not self.is_valid_range(byte_idx, 1):
-            return Error()
+            return Error(ErrorCode.E039, "the access is outside of the object")
 
-        return self.bytes.get(byte_idx)
+        return self.bytes.get(self.offset + byte_idx)
 
     def get_sub_mem(self,
                     byte_idx: int,
                     val_type: ValType) -> Error | MemBlock:
-        if not self.is_alive:
-            return Error()
+        if not self.root.is_alive:
+            return Error(ErrorCode.E041, "the object no longer exists")
 
         if not self.is_valid_range(byte_idx, val_type.size):
-            return Error()
+            return Error(ErrorCode.E039, "the access is outside of the object")
 
         if not self.is_valid_type(byte_idx, val_type):
-            return Error()
+            label = "the object there has a different type"
+            return Error(ErrorCode.E040, label)
 
-        block = MemBlock(val_type)
-        block.bytes = self.bytes.copy_bytes(byte_idx, val_type.size)
-
-        return block
+        return self.view(byte_idx, val_type)
 
     def set(self, byte_idx: int, byte: Byte) -> Error | None:
-        if not self.is_alive:
-            return Error()
+        if not self.root.is_alive:
+            return Error(ErrorCode.E041, "the object no longer exists")
 
         if not self.is_valid_range(byte_idx, 1):
-            return Error()
+            return Error(ErrorCode.E039, "the access is outside of the object")
 
-        self.bytes.set(byte_idx, byte)
+        self.bytes.set(self.offset + byte_idx, byte)
+        return None
 
     def set_sub_mem(self,
                     byte_idx: int,
                     block: MemBlock) -> Error | None:
-        if not self.is_alive:
-            return Error()
+        if not self.root.is_alive:
+            return Error(ErrorCode.E041, "the object no longer exists")
 
         if not self.is_valid_range(byte_idx, block.val_type.size):
-            return Error()
+            return Error(ErrorCode.E039, "the access is outside of the object")
 
         if not self.is_valid_type(byte_idx, block.val_type):
-            return Error()
+            label = "the object there has a different type"
+            return Error(ErrorCode.E040, label)
 
-        self.bytes.set_bytes(byte_idx, block.bytes)
+        bytes = block.bytes.copy_bytes(block.offset, block.size())
+        self.bytes.set_bytes(self.offset + byte_idx, bytes)
+
+        return None
